@@ -1,0 +1,15 @@
+{
+  "name": "meeting-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Stage-1 mediasoup SFU demo server (single worker, single router)",
+  "scripts": {
+    "dev": "node --watch src/index.js",
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "mediasoup": "3.19.3",
+    "ws": "^8.18.0"
+  }
+}

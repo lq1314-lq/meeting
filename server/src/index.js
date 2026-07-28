@@ -1,0 +1,356 @@
+// Stage-1 mediasoup demo: HTTP static server + WebSocket signaling.
+//
+// Signaling protocol (JSON over WebSocket). Two message shapes:
+//   request  : { id, action, data }  -> server replies { id, response:true, data|error }
+//   notify   : { action, data }       -> fire-and-forget (server -> client broadcasts)
+//
+// Full media flow this file orchestrates:
+//   1. client connects  -> server assigns peerId, sends router RTP capabilities
+//   2. getRouterRtpCapabilities (already sent on connect, kept for symmetry)
+//   3. createWebRtcTransport (x2: one send, one recv)
+//   4. connectTransport (DTLS handshake)
+//   5. produce            -> peer publishes a track; server broadcasts newProducer
+//   6. consume            -> peer subscribes to another peer's producer
+//   7. resumeConsumer     -> consumers start paused, then resume
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { randomUUID } from 'node:crypto';
+import { WebSocketServer } from 'ws';
+
+import { config } from './config.js';
+import {
+  startMediasoup,
+  getRouter,
+  getAudioLevelObserver,
+  createWebRtcTransport,
+} from './mediasoup.js';
+import { getOrCreateRoom, Peer } from './room.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// Stage 1: everyone lands in the same room.
+const ROOM_ID = 'demo';
+
+// ---- tiny WS helpers -------------------------------------------------------
+
+function send(ws, msg) {
+  if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(msg));
+}
+
+function reply(ws, requestId, data) {
+  send(ws, { id: requestId, response: true, data });
+}
+
+function replyError(ws, requestId, message) {
+  send(ws, { id: requestId, response: true, error: message });
+}
+
+function notify(ws, action, data) {
+  send(ws, { action, data });
+}
+
+// Broadcast a notification to every peer in the room except `exceptId`.
+function broadcast(room, exceptId, action, data) {
+  for (const peer of room.peers.values()) {
+    if (peer.id === exceptId) continue;
+    notify(peer.ws, action, data);
+  }
+}
+
+// ---- request handlers ------------------------------------------------------
+
+const handlers = {
+  getRouterRtpCapabilities(peer, room, data) {
+    return getRouter().rtpCapabilities;
+  },
+
+  async createWebRtcTransport(peer, room, { direction }) {
+    const { transport, params } = await createWebRtcTransport();
+    peer.addTransport(transport);
+    // Log ICE/DTLS state transitions helps debugging the demo.
+    transport.on('dtlsstatechange', (state) => {
+      if (state === 'failed' || state === 'closed') {
+        // Connection dropped; nothing to do at stage 1 beyond noting it.
+      }
+    });
+    return { ...params, direction };
+  },
+
+  async connectTransport(peer, room, { transportId, dtlsParameters }) {
+    const transport = peer.transports.get(transportId);
+    if (!transport) throw new Error(`transport ${transportId} not found`);
+    await transport.connect({ dtlsParameters });
+    return { connected: true };
+  },
+
+  async produce(peer, room, { transportId, kind, rtpParameters, appData }) {
+    const transport = peer.transports.get(transportId);
+    if (!transport) throw new Error(`transport ${transportId} not found`);
+
+    const mediaType = appData?.mediaType || kind;
+    const producer = await transport.produce({
+      kind,
+      rtpParameters,
+      appData: { ...appData, peerId: peer.id, mediaType },
+    });
+    peer.addProducer(producer);
+
+    // Feed audio producers to the active-speaker observer.
+    if (kind === 'audio') {
+      try {
+        await getAudioLevelObserver().addProducer({ producerId: producer.id });
+      } catch {
+        // Non-fatal: observer may reject if the producer closed immediately.
+      }
+    }
+
+    // When a producer closes (e.g. user stops screen share), tell everyone so
+    // they can drop the corresponding tile. This fires for close() and on
+    // transport teardown.
+    producer.on('transportclose', () => producer.close());
+    producer.observer.on('close', () => {
+      broadcast(room, peer.id, 'producerClosed', {
+        producerId: producer.id,
+        peerId: peer.id,
+        mediaType,
+      });
+    });
+
+    // Tell everyone else a new stream is available so they can consume it.
+    broadcast(room, peer.id, 'newProducer', {
+      producerId: producer.id,
+      peerId: peer.id,
+      kind: producer.kind,
+      mediaType,
+    });
+
+    return { id: producer.id };
+  },
+
+  // Explicit producer close (used when the client stops screen sharing).
+  closeProducer(peer, room, { producerId }) {
+    const producer = peer.producers.get(producerId);
+    if (!producer) throw new Error(`producer ${producerId} not found`);
+    producer.close();
+    peer.producers.delete(producerId);
+    return { closed: true };
+  },
+
+  chatMessage(peer, room, { text }) {
+    const clean = String(text || '').slice(0, 500);
+    if (!clean.trim()) return { sent: false };
+    // Broadcast to everyone else; sender echoes locally for instant feedback.
+    broadcast(room, peer.id, 'chatMessage', {
+      peerId: peer.id,
+      displayName: peer.displayName,
+      text: clean,
+      ts: Date.now(),
+    });
+    return { sent: true, ts: Date.now() };
+  },
+
+  async consume(peer, room, { transportId, producerId, rtpCapabilities }) {
+    const router = getRouter();
+    if (!router.canConsume({ producerId, rtpCapabilities })) {
+      throw new Error(`cannot consume producer ${producerId}`);
+    }
+
+    const transport = peer.transports.get(transportId);
+    if (!transport) throw new Error(`transport ${transportId} not found`);
+
+    // Start paused: the client resumes once the <video>/<audio> element is
+    // wired up, avoiding a burst of media before it can be rendered.
+    const consumer = await transport.consume({
+      producerId,
+      rtpCapabilities,
+      paused: true,
+    });
+    peer.addConsumer(consumer);
+
+    // If the source producer goes away, tell this peer to tear down the consumer.
+    consumer.on('producerclose', () => {
+      peer.consumers.delete(consumer.id);
+      notify(peer.ws, 'consumerClosed', { consumerId: consumer.id });
+    });
+
+    return {
+      id: consumer.id,
+      producerId,
+      kind: consumer.kind,
+      rtpParameters: consumer.rtpParameters,
+    };
+  },
+
+  async resumeConsumer(peer, room, { consumerId }) {
+    const consumer = peer.consumers.get(consumerId);
+    if (!consumer) throw new Error(`consumer ${consumerId} not found`);
+    await consumer.resume();
+    return { resumed: true };
+  },
+
+  // Sent by the client right after it knows its transports; returns the list of
+  // producers that already exist in the room so the newcomer can consume them.
+  getProducers(peer, room) {
+    return room.otherProducers(peer.id);
+  },
+
+  setDisplayName(peer, room, { displayName }) {
+    peer.displayName = String(displayName || '').slice(0, 32) || peer.displayName;
+    broadcast(room, peer.id, 'peerUpdated', {
+      peerId: peer.id,
+      displayName: peer.displayName,
+    });
+    return { displayName: peer.displayName };
+  },
+};
+
+// ---- connection lifecycle --------------------------------------------------
+
+function handleConnection(ws) {
+  const peerId = randomUUID();
+  const room = getOrCreateRoom(ROOM_ID);
+  const peer = new Peer(peerId, ws);
+  room.addPeer(peer);
+
+  console.log(`[ws] peer ${peerId.slice(0, 8)} joined (room has ${room.peers.size})`);
+
+  // Greet: hand over the peer's id, the router capabilities, and the current
+  // roster so the client can render existing participants immediately.
+  send(ws, {
+    action: 'welcome',
+    data: {
+      peerId,
+      routerRtpCapabilities: getRouter().rtpCapabilities,
+      peers: [...room.peers.values()]
+        .filter((p) => p.id !== peerId)
+        .map((p) => ({ peerId: p.id, displayName: p.displayName })),
+    },
+  });
+
+  // Announce the newcomer to everyone else.
+  broadcast(room, peerId, 'peerJoined', {
+    peerId,
+    displayName: peer.displayName,
+  });
+
+  ws.on('message', async (raw) => {
+    let msg;
+    try {
+      msg = JSON.parse(raw.toString());
+    } catch {
+      return; // ignore malformed frames
+    }
+
+    // Only requests carry an `id` + `action`. Notifications are ignored here.
+    const { id, action, data } = msg;
+    if (!action || id === undefined) return;
+
+    const handler = handlers[action];
+    if (!handler) {
+      replyError(ws, id, `unknown action: ${action}`);
+      return;
+    }
+
+    try {
+      const result = await handler(peer, room, data || {});
+      reply(ws, id, result);
+    } catch (err) {
+      console.error(`[ws] action ${action} failed:`, err.message);
+      replyError(ws, id, err.message);
+    }
+  });
+
+  ws.on('close', () => {
+    room.removePeer(peerId);
+    broadcast(room, peerId, 'peerLeft', { peerId });
+    console.log(
+      `[ws] peer ${peerId.slice(0, 8)} left (room has ${room.peers.size})`,
+    );
+  });
+}
+
+// ---- static file server (serves the built client) -------------------------
+
+const CLIENT_DIST = path.resolve(__dirname, '../../client/dist');
+const MIME = {
+  '.html': 'text/html',
+  '.js': 'text/javascript',
+  '.css': 'text/css',
+  '.map': 'application/json',
+  '.ico': 'image/x-icon',
+};
+
+function serveStatic(req, res) {
+  let urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+  if (urlPath === '/') urlPath = '/index.html';
+  const filePath = path.join(CLIENT_DIST, urlPath);
+
+  // Prevent path traversal outside the dist dir.
+  if (!filePath.startsWith(CLIENT_DIST)) {
+    res.writeHead(403).end('forbidden');
+    return;
+  }
+
+  fs.readFile(filePath, (err, buf) => {
+    if (err) {
+      // SPA fallback: unknown paths return index.html if the build exists.
+      const indexPath = path.join(CLIENT_DIST, 'index.html');
+      fs.readFile(indexPath, (err2, indexBuf) => {
+        if (err2) {
+          res
+            .writeHead(404, { 'content-type': 'text/plain' })
+            .end('client not built yet — run `npm run dev` in /client');
+        } else {
+          res.writeHead(200, { 'content-type': 'text/html' }).end(indexBuf);
+        }
+      });
+      return;
+    }
+    const ext = path.extname(filePath);
+    res.writeHead(200, { 'content-type': MIME[ext] || 'application/octet-stream' });
+    res.end(buf);
+  });
+}
+
+// ---- boot ------------------------------------------------------------------
+
+// Send an action to every peer currently in a room.
+function broadcastAll(room, action, data) {
+  if (!room) return;
+  for (const peer of room.peers.values()) notify(peer.ws, action, data);
+}
+
+async function main() {
+  await startMediasoup();
+
+  // Relay active-speaker events to the room. `volumes` carries the loudest
+  // producer; `silence` means nobody is above threshold.
+  const observer = getAudioLevelObserver();
+  observer.on('volumes', (volumes) => {
+    const room = getOrCreateRoom(ROOM_ID);
+    const { producer, volume } = volumes[0];
+    const peerId = producer.appData?.peerId;
+    if (peerId) broadcastAll(room, 'activeSpeaker', { peerId, volume });
+  });
+  observer.on('silence', () => {
+    const room = getOrCreateRoom(ROOM_ID);
+    broadcastAll(room, 'activeSpeaker', { peerId: null });
+  });
+
+  const server = http.createServer(serveStatic);
+  const wss = new WebSocketServer({ server, path: '/ws' });
+  wss.on('connection', handleConnection);
+
+  server.listen(config.listenPort, () => {
+    console.log(`[http] listening on http://localhost:${config.listenPort}`);
+    console.log(`[ws]   signaling on ws://localhost:${config.listenPort}/ws`);
+    console.log('       (during dev, open the Vite URL printed by the client)');
+  });
+}
+
+main().catch((err) => {
+  console.error('fatal:', err);
+  process.exit(1);
+});

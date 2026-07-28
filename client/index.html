@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Meeting — Stage 1</title>
+    <style>
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, sans-serif;
+        background: #1a1a1e;
+        color: #e8e8ea;
+      }
+      #join {
+        display: flex;
+        gap: 8px;
+        padding: 16px;
+        align-items: center;
+        background: #232329;
+        border-bottom: 1px solid #34343c;
+      }
+      #join input {
+        padding: 8px 12px;
+        border: 1px solid #44444e;
+        border-radius: 6px;
+        background: #2c2c34;
+        color: #e8e8ea;
+        font-size: 14px;
+      }
+      button {
+        padding: 8px 16px;
+        border: none;
+        border-radius: 6px;
+        background: #3b82f6;
+        color: white;
+        font-size: 14px;
+        cursor: pointer;
+      }
+      button:hover { background: #2563eb; }
+      button:disabled { background: #44444e; cursor: not-allowed; }
+      button.off { background: #6b7280; }
+      #status { margin-left: auto; font-size: 13px; color: #9ca3af; }
+      /* main = video grid + chat panel side by side */
+      #main {
+        display: flex;
+        height: calc(100vh - 65px);
+      }
+      #grid {
+        flex: 1;
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+        grid-auto-rows: min-content;
+        gap: 12px;
+        padding: 16px;
+        overflow-y: auto;
+        align-content: start;
+      }
+      .tile {
+        position: relative;
+        background: #000;
+        border-radius: 10px;
+        overflow: hidden;
+        aspect-ratio: 16 / 9;
+        border: 3px solid transparent;
+        transition: border-color 0.15s;
+      }
+      /* Active speaker highlight */
+      .tile.speaking { border-color: #22c55e; }
+      /* Screen-share tiles span the full row and are taller */
+      .tile.screen { grid-column: 1 / -1; aspect-ratio: 16 / 8; }
+      .tile video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+      .tile.cam video { object-fit: cover; }
+      .tile .label {
+        position: absolute;
+        left: 8px;
+        bottom: 8px;
+        padding: 3px 8px;
+        background: rgba(0, 0, 0, 0.6);
+        border-radius: 5px;
+        font-size: 12px;
+      }
+      /* Chat panel */
+      #chat {
+        width: 300px;
+        border-left: 1px solid #34343c;
+        display: flex;
+        flex-direction: column;
+        background: #202027;
+      }
+      #chatLog {
+        flex: 1;
+        overflow-y: auto;
+        padding: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .msg { font-size: 13px; line-height: 1.4; }
+      .msg .from { color: #60a5fa; font-weight: 600; margin-right: 6px; }
+      .msg.system { color: #9ca3af; font-style: italic; }
+      #chatInputRow { display: flex; gap: 8px; padding: 12px; border-top: 1px solid #34343c; }
+      #chatInput {
+        flex: 1;
+        padding: 8px 12px;
+        border: 1px solid #44444e;
+        border-radius: 6px;
+        background: #2c2c34;
+        color: #e8e8ea;
+        font-size: 14px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="join">
+      <input id="name" placeholder="你的昵称" value="" />
+      <button id="joinBtn">加入会议</button>
+      <button id="camBtn" disabled>关闭摄像头</button>
+      <button id="micBtn" disabled>关闭麦克风</button>
+      <button id="screenBtn" disabled>共享屏幕</button>
+      <span id="status">未连接</span>
+    </div>
+    <div id="main">
+      <div id="grid"></div>
+      <div id="chat">
+        <div id="chatLog"></div>
+        <div id="chatInputRow">
+          <input id="chatInput" placeholder="输入消息…" disabled />
+          <button id="chatSend" disabled>发送</button>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
