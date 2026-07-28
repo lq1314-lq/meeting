@@ -46,6 +46,23 @@ export class Signaling {
     }
   }
 
+  // Close the socket and reject any in-flight requests. Used to tear down a
+  // half-open connection after a failed join so the next attempt starts clean.
+  close(): void {
+    if (this.ws) {
+      // Drop the onclose handler so we don't fire a spurious _disconnected.
+      this.ws.onclose = null;
+      try {
+        this.ws.close();
+      } catch {
+        /* already closing */
+      }
+      this.ws = undefined;
+    }
+    for (const [, p] of this.pending) p.reject(new Error('connection closed'));
+    this.pending.clear();
+  }
+
   request<T = any>(action: string, data?: unknown): Promise<T> {
     return new Promise((resolve, reject) => {
       const id = this.nextId++;

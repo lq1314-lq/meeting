@@ -3,133 +3,841 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Meeting — Stage 1</title>
+    <title>会议</title>
     <style>
+      :root {
+        --accent: #2b7fff;
+        --accent-hover: #1a6fff;
+        --danger: #f5483b;
+        --bg: #f2f3f5;
+        --panel: #ffffff;
+        --border: #e5e6eb;
+        --text: #1f2329;
+        --text-sub: #86909c;
+        --tile-bg: #e9ebf0;
+        --tile-video: #17181c;
+      }
       * { box-sizing: border-box; }
+      html, body { height: 100%; }
       body {
         margin: 0;
-        font-family: system-ui, -apple-system, sans-serif;
-        background: #1a1a1e;
-        color: #e8e8ea;
+        font-family: "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        overflow: hidden;
       }
-      #join {
+      button { font-family: inherit; cursor: pointer; border: none; background: none; }
+      .hidden { display: none !important; }
+
+      /* ---- app shell ---- */
+      #app {
         display: flex;
-        gap: 8px;
-        padding: 16px;
+        flex-direction: column;
+        height: 100vh;
+      }
+
+      /* ---- top bar ---- */
+      #topbar {
+        display: flex;
         align-items: center;
-        background: #232329;
-        border-bottom: 1px solid #34343c;
+        height: 48px;
+        padding: 0 12px;
+        background: var(--panel);
+        border-bottom: 1px solid var(--border);
+        flex-shrink: 0;
+        gap: 12px;
       }
-      #join input {
-        padding: 8px 12px;
-        border: 1px solid #44444e;
-        border-radius: 6px;
-        background: #2c2c34;
-        color: #e8e8ea;
-        font-size: 14px;
-      }
-      button {
-        padding: 8px 16px;
-        border: none;
-        border-radius: 6px;
-        background: #3b82f6;
-        color: white;
-        font-size: 14px;
-        cursor: pointer;
-      }
-      button:hover { background: #2563eb; }
-      button:disabled { background: #44444e; cursor: not-allowed; }
-      button.off { background: #6b7280; }
-      #status { margin-left: auto; font-size: 13px; color: #9ca3af; }
-      /* main = video grid + chat panel side by side */
-      #main {
+      .tb-left, .tb-right { display: flex; align-items: center; gap: 8px; }
+      .tb-right { margin-left: auto; }
+      .logo {
         display: flex;
-        height: calc(100vh - 65px);
+        align-items: center;
+        gap: 6px;
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--text);
+      }
+      .logo::before {
+        content: "";
+        width: 18px; height: 18px;
+        border-radius: 5px;
+        background: linear-gradient(135deg, #2b7fff, #4facff);
+      }
+      #timer {
+        font-size: 13px;
+        color: var(--text-sub);
+        font-variant-numeric: tabular-nums;
+        min-width: 42px;
+      }
+      #meetingId {
+        font-size: 13px;
+        color: var(--text);
+        background: #f2f3f5;
+        padding: 3px 10px;
+        border-radius: 6px;
+        cursor: pointer;
+        font-variant-numeric: tabular-nums;
+      }
+      #meetingId:hover { background: #e8eaed; }
+      #status { font-size: 12px; color: var(--text-sub); }
+      .tb-btn {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        padding: 6px 10px;
+        border-radius: 6px;
+        font-size: 13px;
+        color: var(--text);
+      }
+      .tb-btn:hover { background: #f2f3f5; }
+      .tb-btn svg { width: 16px; height: 16px; }
+      .tb-icon {
+        width: 30px; height: 30px;
+        display: flex; align-items: center; justify-content: center;
+        border-radius: 6px; color: var(--text-sub);
+      }
+      .tb-icon:hover { background: #f2f3f5; }
+      .tb-icon svg { width: 17px; height: 17px; }
+
+      /* ---- main region ---- */
+      #main { flex: 1; display: flex; min-height: 0; }
+      #stage {
+        flex: 1;
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        background: var(--bg);
+      }
+      #speaking-banner {
+        position: absolute;
+        top: 14px; left: 50%;
+        transform: translateX(-50%);
+        background: #eef1f6;
+        color: #4e5969;
+        font-size: 13px;
+        padding: 8px 22px;
+        border-radius: 8px;
+        z-index: 2;
+        max-width: 60%;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
       #grid {
         flex: 1;
         display: grid;
-        grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-        grid-auto-rows: min-content;
+        grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+        grid-auto-rows: 1fr;
         gap: 12px;
-        padding: 16px;
+        padding: 56px 20px 20px;
         overflow-y: auto;
-        align-content: start;
+        place-content: center;
+        align-content: center;
+        justify-items: stretch;
       }
+      /* When only one tile, don't stretch it full-width */
+      #grid:has(.tile:only-child) { grid-template-columns: minmax(240px, 420px); }
+
       .tile {
         position: relative;
-        background: #000;
-        border-radius: 10px;
+        background: var(--tile-bg);
+        border-radius: 12px;
         overflow: hidden;
-        aspect-ratio: 16 / 9;
-        border: 3px solid transparent;
+        aspect-ratio: 16 / 10;
+        border: 2px solid transparent;
         transition: border-color 0.15s;
+        display: flex;
+        align-items: center;
+        justify-content: center;
       }
-      /* Active speaker highlight */
-      .tile.speaking { border-color: #22c55e; }
-      /* Screen-share tiles span the full row and are taller */
+      .tile.speaking { border-color: #26c165; }
       .tile.screen { grid-column: 1 / -1; aspect-ratio: 16 / 8; }
-      .tile video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+      .tile video {
+        width: 100%; height: 100%;
+        object-fit: contain;
+        background: var(--tile-video);
+      }
       .tile.cam video { object-fit: cover; }
+      .tile.has-video { background: var(--tile-video); }
+      /* avatar shown when the tile has no live video */
+      .tile.has-video video { display: block; }
+      .tile:not(.has-video) video { display: none; }
+      .tile .avatar {
+        display: none;
+        flex-direction: column;
+        align-items: center;
+        gap: 12px;
+      }
+      .tile:not(.has-video) .avatar { display: flex; }
+      .avatar .circle {
+        width: 72px; height: 72px;
+        border-radius: 50%;
+        background: linear-gradient(135deg, #7aa8ff, #a98bff);
+        color: #fff;
+        display: flex; align-items: center; justify-content: center;
+        font-size: 30px; font-weight: 500;
+      }
+      .avatar .name {
+        display: flex; align-items: center; gap: 5px;
+        font-size: 14px; color: var(--text);
+      }
+      .avatar .name .mic-dot {
+        width: 16px; height: 16px; color: var(--text-sub);
+      }
       .tile .label {
         position: absolute;
-        left: 8px;
-        bottom: 8px;
-        padding: 3px 8px;
-        background: rgba(0, 0, 0, 0.6);
-        border-radius: 5px;
+        left: 10px; bottom: 10px;
+        padding: 3px 9px;
+        background: rgba(0, 0, 0, 0.45);
+        color: #fff;
+        border-radius: 6px;
         font-size: 12px;
+        z-index: 1;
       }
-      /* Chat panel */
+      /* hide the corner label when the avatar (with its own name) is showing */
+      .tile:not(.has-video) .label { display: none; }
+
+      /* ---- chat panel ---- */
       #chat {
-        width: 300px;
-        border-left: 1px solid #34343c;
+        width: 340px;
+        flex-shrink: 0;
+        border-left: 1px solid var(--border);
         display: flex;
         flex-direction: column;
-        background: #202027;
+        background: var(--panel);
       }
+      .chat-head {
+        display: flex;
+        align-items: center;
+        height: 48px;
+        padding: 0 14px;
+        border-bottom: 1px solid var(--border);
+        font-size: 15px;
+        font-weight: 600;
+      }
+      .chat-head .close {
+        margin-left: auto;
+        width: 28px; height: 28px;
+        border-radius: 6px;
+        display: flex; align-items: center; justify-content: center;
+        color: var(--text-sub);
+      }
+      .chat-head .close:hover { background: #f2f3f5; }
       #chatLog {
         flex: 1;
         overflow-y: auto;
-        padding: 12px;
+        padding: 14px;
         display: flex;
         flex-direction: column;
-        gap: 8px;
+        gap: 12px;
       }
-      .msg { font-size: 13px; line-height: 1.4; }
-      .msg .from { color: #60a5fa; font-weight: 600; margin-right: 6px; }
-      .msg.system { color: #9ca3af; font-style: italic; }
-      #chatInputRow { display: flex; gap: 8px; padding: 12px; border-top: 1px solid #34343c; }
+      .msg { font-size: 13px; line-height: 1.5; }
+      .msg .from { display: block; color: var(--text-sub); font-size: 12px; margin-bottom: 3px; }
+      .msg .body {
+        display: inline-block;
+        background: #f2f3f5;
+        padding: 8px 12px;
+        border-radius: 8px;
+        color: var(--text);
+        max-width: 100%;
+        word-break: break-word;
+      }
+      .msg.mine .from { text-align: right; }
+      .msg.mine { text-align: right; }
+      .msg.mine .body { background: #d8e8ff; }
+      .msg.system { color: var(--text-sub); font-size: 12px; text-align: center; }
+      #chatInputRow { display: flex; gap: 8px; padding: 12px 14px; border-top: 1px solid var(--border); }
       #chatInput {
         flex: 1;
-        padding: 8px 12px;
-        border: 1px solid #44444e;
-        border-radius: 6px;
-        background: #2c2c34;
-        color: #e8e8ea;
+        padding: 9px 12px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: #f7f8fa;
+        color: var(--text);
+        font-size: 13px;
+        outline: none;
+      }
+      #chatInput:focus { border-color: var(--accent); background: #fff; }
+      #chatSend {
+        padding: 9px 18px;
+        border-radius: 8px;
+        background: var(--accent);
+        color: #fff;
+        font-size: 13px;
+      }
+      #chatSend:hover { background: var(--accent-hover); }
+      #chatSend:disabled { background: #c9cdd4; cursor: not-allowed; }
+
+      /* ---- bottom toolbar ---- */
+      #toolbar {
+        display: flex;
+        align-items: center;
+        height: 72px;
+        padding: 0 16px;
+        background: var(--panel);
+        border-top: 1px solid var(--border);
+        flex-shrink: 0;
+        gap: 10px;
+      }
+      .tools-left { display: flex; align-items: center; gap: 10px; }
+      .say-input {
+        width: 190px;
+        padding: 9px 14px 9px 34px;
+        border: 1px solid var(--border);
+        border-radius: 20px;
+        background: #f7f8fa url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2386909c' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='10'/%3E%3Cpath d='M8 14s1.5 2 4 2 4-2 4-2'/%3E%3Cline x1='9' y1='9' x2='9.01' y2='9'/%3E%3Cline x1='15' y1='9' x2='15.01' y2='9'/%3E%3C/svg%3E") no-repeat 12px center;
+        font-size: 13px;
+        color: var(--text);
+        outline: none;
+      }
+      .say-input:focus { border-color: var(--accent); }
+      .hand-btn {
+        width: 40px; height: 40px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        display: flex; align-items: center; justify-content: center;
+        color: var(--text);
+      }
+      .hand-btn:hover { background: #f2f3f5; }
+
+      .tools-center { display: flex; align-items: center; gap: 4px; margin: 0 auto; }
+      .tool {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 4px;
+        min-width: 58px;
+        padding: 6px 8px;
+        border-radius: 8px;
+        color: var(--text);
+        font-size: 12px;
+      }
+      .tool:hover { background: #f2f3f5; }
+      .tool svg { width: 22px; height: 22px; }
+      .tool:disabled { color: #c9cdd4; cursor: not-allowed; }
+      .tool:disabled:hover { background: none; }
+      .tool.active { color: var(--accent); }
+      .tool.warn { color: var(--danger); }
+      .tool.warn svg { color: var(--danger); }
+
+      .tools-right { display: flex; align-items: center; }
+      .end-btn {
+        display: flex; flex-direction: column; align-items: center; gap: 4px;
+        min-width: 62px; padding: 6px 8px;
+        border-radius: 8px;
+        color: var(--danger);
+        font-size: 12px;
+        font-weight: 500;
+      }
+      .end-btn:hover { background: #fef1f0; }
+      .end-btn svg { width: 22px; height: 22px; }
+
+      /* ---- join overlay ---- */
+      #joinOverlay {
+        position: fixed;
+        inset: 0;
+        background: linear-gradient(135deg, #eaf1ff, #f2f3f5);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        z-index: 50;
+      }
+      .join-card {
+        background: #fff;
+        border-radius: 16px;
+        box-shadow: 0 12px 40px rgba(0, 0, 0, 0.12);
+        padding: 36px 40px;
+        width: 360px;
+        text-align: center;
+      }
+      .join-card h1 { font-size: 20px; margin: 0 0 6px; }
+      .join-card p { color: var(--text-sub); font-size: 13px; margin: 0 0 24px; }
+      .join-card input {
+        width: 100%;
+        padding: 12px 14px;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        font-size: 14px;
+        outline: none;
+        margin-bottom: 14px;
+      }
+      .join-card input:focus { border-color: var(--accent); }
+      .join-card button {
+        width: 100%;
+        padding: 12px;
+        border-radius: 10px;
+        background: var(--accent);
+        color: #fff;
+        font-size: 15px;
+        font-weight: 500;
+      }
+      .join-card button:hover { background: var(--accent-hover); }
+      .join-card button:disabled { background: #c9cdd4; cursor: not-allowed; }
+
+      /* ---- spotlight layout ---- */
+      #grid.spotlight {
+        grid-template-columns: 1fr !important;
+        grid-auto-rows: auto;
+        align-content: start;
+      }
+      #grid.spotlight .tile { aspect-ratio: 16 / 9; }
+      #grid.spotlight .tile:not(.spotlighted) {
+        aspect-ratio: 16 / 10;
+        max-width: 200px;
+        justify-self: center;
+      }
+      #grid.spotlight .tile.spotlighted { grid-column: 1 / -1; }
+
+      /* raised-hand badge on a tile */
+      .tile .hand-badge {
+        position: absolute;
+        top: 10px; right: 10px;
+        width: 28px; height: 28px;
+        background: #ffb300;
+        border-radius: 50%;
+        display: none;
+        align-items: center; justify-content: center;
+        z-index: 2;
+        animation: handWave 0.6s ease-in-out infinite alternate;
+      }
+      .tile.hand-raised .hand-badge { display: flex; }
+      .tile .hand-badge svg { width: 16px; height: 16px; color: #5c3d00; }
+      @keyframes handWave { from { transform: rotate(-8deg); } to { transform: rotate(8deg); } }
+      .hand-btn.active { background: #fff7e0; color: #b47f00; border-color: #ffdd80; }
+
+      /* ---- side panel (members) — mirrors chat panel ---- */
+      #members {
+        width: 300px;
+        flex-shrink: 0;
+        border-left: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        background: var(--panel);
+      }
+      #memberList { flex: 1; overflow-y: auto; padding: 8px 0; }
+      .member-row {
+        display: flex; align-items: center; gap: 10px;
+        padding: 9px 16px;
         font-size: 14px;
       }
+      .member-row .m-circle {
+        width: 34px; height: 34px; border-radius: 50%;
+        background: linear-gradient(135deg, #7aa8ff, #a98bff);
+        color: #fff; display: flex; align-items: center; justify-content: center;
+        font-size: 15px; flex-shrink: 0;
+      }
+      .member-row .m-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .member-row .m-tag { font-size: 11px; color: var(--text-sub); }
+      .member-row .m-hand { color: #ffb300; }
+      .member-row .m-hand svg { width: 16px; height: 16px; display: block; }
+
+      /* ---- modal (settings) ---- */
+      .modal-mask {
+        position: fixed; inset: 0;
+        background: rgba(0, 0, 0, 0.4);
+        display: flex; align-items: center; justify-content: center;
+        z-index: 60;
+      }
+      .modal {
+        background: #fff;
+        border-radius: 14px;
+        width: 420px; max-width: 92vw;
+        box-shadow: 0 12px 40px rgba(0, 0, 0, 0.18);
+        overflow: hidden;
+      }
+      .modal-head {
+        display: flex; align-items: center;
+        padding: 16px 18px;
+        font-size: 16px; font-weight: 600;
+        border-bottom: 1px solid var(--border);
+      }
+      .modal-head .close {
+        margin-left: auto; width: 28px; height: 28px;
+        border-radius: 6px; display: flex; align-items: center; justify-content: center;
+        color: var(--text-sub);
+      }
+      .modal-head .close:hover { background: #f2f3f5; }
+      .modal-body { padding: 18px; display: flex; flex-direction: column; gap: 16px; }
+      .field label { display: block; font-size: 13px; color: var(--text-sub); margin-bottom: 6px; }
+      .field select {
+        width: 100%; padding: 9px 12px;
+        border: 1px solid var(--border); border-radius: 8px;
+        font-size: 13px; background: #f7f8fa; outline: none;
+      }
+      .field select:focus { border-color: var(--accent); background: #fff; }
+      .modal-input {
+        width: 100%; padding: 10px 12px;
+        border: 1px solid var(--border); border-radius: 8px;
+        font-size: 14px; background: #f7f8fa; outline: none;
+      }
+      .modal-input:focus { border-color: var(--accent); background: #fff; }
+      .modal-primary {
+        width: 100%; padding: 11px;
+        border-radius: 8px; background: var(--accent);
+        color: #fff; font-size: 15px; font-weight: 500;
+      }
+      .modal-primary:hover { background: var(--accent-hover); }
+      .modal-primary:disabled { background: #c9cdd4; cursor: not-allowed; }
+
+      /* ---- toast ---- */
+      #toast {
+        position: fixed;
+        bottom: 92px; left: 50%;
+        transform: translateX(-50%);
+        background: rgba(0, 0, 0, 0.8);
+        color: #fff; font-size: 13px;
+        padding: 10px 20px; border-radius: 8px;
+        z-index: 70;
+        opacity: 0; pointer-events: none;
+        transition: opacity 0.25s;
+      }
+      #toast.show { opacity: 1; }
+
+      /* recording indicator on the record button */
+      .tool.recording { color: var(--danger); }
+      .tool.recording svg circle:last-child { fill: var(--danger); }
+
+      /* ===== home screen (Tencent-style) ===== */
+      #home {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        background: var(--panel);
+        z-index: 40;
+      }
+      /* left rail */
+      .home-rail {
+        width: 88px;
+        flex-shrink: 0;
+        background: #f7f8fa;
+        border-right: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        padding: 22px 0;
+        gap: 8px;
+      }
+      .home-rail .avatar-lg {
+        width: 46px; height: 46px;
+        border-radius: 50%;
+        background: linear-gradient(135deg, #7aa8ff, #a98bff);
+        color: #fff;
+        display: flex; align-items: center; justify-content: center;
+        font-size: 18px; font-weight: 500;
+        margin-bottom: 18px;
+      }
+      .rail-item {
+        display: flex; flex-direction: column; align-items: center; gap: 4px;
+        width: 100%; padding: 10px 0;
+        color: var(--text-sub); font-size: 12px;
+      }
+      .rail-item svg { width: 22px; height: 22px; }
+      .rail-item.active { color: var(--accent); }
+      .rail-item.active svg { color: var(--accent); }
+      .rail-spacer { flex: 1; }
+
+      /* main area: card grid + date panel */
+      .home-body { flex: 1; display: flex; min-width: 0; }
+      .home-cards {
+        width: 340px;
+        flex-shrink: 0;
+        padding: 56px 40px;
+        display: grid;
+        grid-template-columns: repeat(2, 116px);
+        grid-auto-rows: 116px;
+        gap: 28px 40px;
+        align-content: start;
+        justify-content: center;
+        border-right: 1px solid var(--border);
+      }
+      .home-card {
+        display: flex; flex-direction: column; align-items: center; gap: 12px;
+        color: var(--text); font-size: 14px;
+      }
+      .home-card .card-icon {
+        width: 64px; height: 64px;
+        border-radius: 16px;
+        display: flex; align-items: center; justify-content: center;
+        color: #fff;
+        transition: transform 0.12s, box-shadow 0.12s;
+      }
+      .home-card:hover .card-icon { transform: translateY(-2px); box-shadow: 0 8px 18px rgba(43, 127, 255, 0.28); }
+      .home-card .card-icon svg { width: 30px; height: 30px; }
+      .home-card.join .card-icon { background: linear-gradient(135deg, #4a97ff, #2b7fff); }
+      .home-card.quick .card-icon { background: linear-gradient(135deg, #38b6ff, #2b8fff); }
+      .home-card.schedule .card-icon { background: linear-gradient(135deg, #46c37b, #2fae8e); }
+      .home-card.share .card-icon { background: linear-gradient(135deg, #4a97ff, #6a7bff); }
+
+      .home-date { flex: 1; padding: 48px 40px; min-width: 0; }
+      .home-date .big-date { font-size: 30px; font-weight: 600; margin-bottom: 20px; }
+      .home-date .date-sub {
+        display: flex; align-items: center; gap: 8px;
+        color: var(--text-sub); font-size: 13px;
+        padding-bottom: 20px; border-bottom: 1px solid var(--border);
+      }
+      .home-date .date-sub .all { margin-left: auto; color: var(--text-sub); background: #f2f3f5; padding: 4px 10px; border-radius: 6px; }
+      .home-date .day-group { margin-top: 24px; }
+      .home-date .day-label { color: var(--text-sub); font-size: 12px; margin-bottom: 14px; }
+      .home-date .meet-item .m-title { font-size: 15px; margin-bottom: 6px; }
+      .home-date .meet-item .m-meta { color: var(--text-sub); font-size: 13px; }
+      .home-date .empty { color: var(--text-sub); font-size: 13px; margin-top: 40px; text-align: center; }
+
+      /* dropdown caret on cards */
+      .home-card .caret { display: inline-flex; }
+      .home-card .caret svg { width: 12px; height: 12px; }
     </style>
   </head>
   <body>
-    <div id="join">
-      <input id="name" placeholder="你的昵称" value="" />
-      <button id="joinBtn">加入会议</button>
-      <button id="camBtn" disabled>关闭摄像头</button>
-      <button id="micBtn" disabled>关闭麦克风</button>
-      <button id="screenBtn" disabled>共享屏幕</button>
-      <span id="status">未连接</span>
+    <div id="app">
+      <!-- ===== top bar ===== -->
+      <header id="topbar">
+        <div class="tb-left">
+          <span class="logo">免费版会议</span>
+          <span id="meetingId" class="hidden" title="点击复制会议号"></span>
+          <span id="timer">00:00</span>
+          <span id="status">未连接</span>
+        </div>
+        <div class="tb-right">
+          <button class="tb-btn" id="layoutBtn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+            <span id="layoutLabel">宫格布局</span>
+          </button>
+          <button class="tb-btn" id="hostBtn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a5 5 0 0 0-5 5v3a5 5 0 0 0 10 0V7a5 5 0 0 0-5-5z"/><path d="M5 10v1a7 7 0 0 0 14 0v-1"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+            主持人工具
+          </button>
+          <button class="tb-btn" id="settingsBtn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            设置
+          </button>
+          <button class="tb-icon" id="fullscreenBtn" title="全屏">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- ===== main ===== -->
+      <div id="main">
+        <div id="stage">
+          <div id="speaking-banner">正在讲话:</div>
+          <div id="grid"></div>
+        </div>
+        <aside id="chat" class="hidden">
+          <div class="chat-head">
+            聊天
+            <button class="close" id="chatClose" title="关闭">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+            </button>
+          </div>
+          <div id="chatLog"></div>
+          <div id="chatInputRow">
+            <input id="chatInput" placeholder="输入消息…" disabled />
+            <button id="chatSend" disabled>发送</button>
+          </div>
+        </aside>
+        <aside id="members" class="hidden">
+          <div class="chat-head">
+            <span id="membersTitle">成员 (1)</span>
+            <button class="close" id="membersClose" title="关闭">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+            </button>
+          </div>
+          <div id="memberList"></div>
+        </aside>
+      </div>
+
+      <!-- ===== bottom toolbar ===== -->
+      <footer id="toolbar">
+        <div class="tools-left">
+          <input class="say-input" placeholder="说点什么..." />
+          <button class="hand-btn" title="举手">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M18 11V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2M14 10V4a2 2 0 0 0-2-2 2 2 0 0 0-2 2v2M10 10.5V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></svg>
+          </button>
+        </div>
+
+        <div class="tools-center">
+          <button class="tool" id="micBtn" disabled>
+            <svg id="micIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z"/><path d="M19 10v1a7 7 0 0 1-14 0v-1"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+            <span id="micLabel">静音</span>
+          </button>
+          <button class="tool" id="camBtn" disabled>
+            <svg id="camIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
+            <span id="camLabel">停止视频</span>
+          </button>
+          <button class="tool" id="screenBtn" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/><path d="M12 7v6M9 10l3-3 3 3"/></svg>
+            <span id="screenLabel">共享屏幕</span>
+          </button>
+          <button class="tool" id="inviteBtn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><line x1="19" y1="8" x2="19" y2="14"/><line x1="22" y1="11" x2="16" y2="11"/></svg>
+            <span>邀请</span>
+          </button>
+          <button class="tool" id="membersBtn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+            <span id="membersLabel">成员(1)</span>
+          </button>
+          <button class="tool" id="chatBtn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+            <span>聊天</span>
+          </button>
+          <button class="tool" id="recordBtn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4" fill="currentColor"/></svg>
+            <span>录制</span>
+          </button>
+          <button class="tool" id="appsBtn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+            <span>应用</span>
+          </button>
+        </div>
+
+        <div class="tools-right">
+          <button class="end-btn" id="leaveBtn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+            结束会议
+          </button>
+        </div>
+      </footer>
     </div>
-    <div id="main">
-      <div id="grid"></div>
-      <div id="chat">
-        <div id="chatLog"></div>
-        <div id="chatInputRow">
-          <input id="chatInput" placeholder="输入消息…" disabled />
-          <button id="chatSend" disabled>发送</button>
+
+    <!-- ===== home screen ===== -->
+    <div id="home">
+      <nav class="home-rail">
+        <div class="avatar-lg" id="railAvatar">我</div>
+        <div class="rail-item active">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
+          会议
+        </div>
+        <div class="rail-item">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          通讯录
+        </div>
+        <div class="rail-item">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4" fill="currentColor"/></svg>
+          录制
+        </div>
+        <div class="rail-spacer"></div>
+        <div class="rail-item">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          设置
+        </div>
+      </nav>
+
+      <div class="home-body">
+        <div class="home-cards">
+          <button class="home-card join" id="cardJoin">
+            <span class="card-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </span>
+            加入会议
+          </button>
+          <button class="home-card quick" id="cardQuick">
+            <span class="card-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" fill="currentColor" stroke="none"/></svg>
+            </span>
+            快速会议
+          </button>
+          <button class="home-card schedule" id="cardSchedule">
+            <span class="card-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="20 6 9 17 4 12"/></svg>
+            </span>
+            预定会议
+          </button>
+          <button class="home-card share" id="cardShare">
+            <span class="card-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+            </span>
+            共享屏幕
+          </button>
+        </div>
+
+        <div class="home-date">
+          <div class="big-date" id="homeBigDate">—</div>
+          <div class="date-sub">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+            <span>其他设备未登录（未入会）</span>
+            <span class="all">全部会议 ›</span>
+          </div>
+          <div class="day-group">
+            <div class="day-label" id="homeDayLabel"></div>
+            <div class="empty">暂无会议安排，点击左侧卡片发起或加入会议</div>
+          </div>
         </div>
       </div>
     </div>
+
+    <!-- ===== join meeting modal ===== -->
+    <div id="joinModal" class="modal-mask hidden">
+      <div class="modal">
+        <div class="modal-head">
+          加入会议
+          <button class="close" id="joinModalClose" title="关闭">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <div class="modal-body">
+          <div class="field">
+            <label for="joinRoomId">会议号</label>
+            <input id="joinRoomId" class="modal-input" placeholder="输入会议号" inputmode="numeric" />
+          </div>
+          <div class="field">
+            <label for="joinName">你的昵称</label>
+            <input id="joinName" class="modal-input" placeholder="你的昵称" />
+          </div>
+          <button class="modal-primary" id="joinConfirm">加入会议</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===== create meeting modal (快速会议 / 共享屏幕) ===== -->
+    <div id="createModal" class="modal-mask hidden">
+      <div class="modal">
+        <div class="modal-head">
+          <span id="createTitle">快速会议</span>
+          <button class="close" id="createModalClose" title="关闭">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <div class="modal-body">
+          <div class="field">
+            <label for="createName">你的昵称</label>
+            <input id="createName" class="modal-input" placeholder="你的昵称" />
+          </div>
+          <button class="modal-primary" id="createConfirm">进入会议</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===== settings modal ===== -->
+    <div id="settingsModal" class="modal-mask hidden">
+      <div class="modal">
+        <div class="modal-head">
+          设置
+          <button class="close" id="settingsClose" title="关闭">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+        <div class="modal-body">
+          <div class="field">
+            <label for="camSelect">摄像头</label>
+            <select id="camSelect"><option>默认</option></select>
+          </div>
+          <div class="field">
+            <label for="micSelect">麦克风</label>
+            <select id="micSelect"><option>默认</option></select>
+          </div>
+          <div class="field">
+            <label for="spkSelect">扬声器</label>
+            <select id="spkSelect"><option>默认</option></select>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ===== toast ===== -->
+    <div id="toast"></div>
+
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

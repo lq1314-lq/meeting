@@ -7,6 +7,8 @@ export class Peer {
     this.id = id;
     this.ws = ws;
     this.displayName = `User-${id.slice(0, 4)}`;
+    this.handRaised = false;
+    this.room = null; // set once the peer joins a room via joinRoom
     // mediasoup objects owned by this peer:
     this.transports = new Map(); // transportId -> WebRtcTransport
     this.producers = new Map(); // producerId  -> Producer
@@ -35,13 +37,18 @@ export class Peer {
 }
 
 export class Room {
-  constructor(id) {
+  constructor(id, router, audioLevelObserver) {
     this.id = id;
     this.peers = new Map(); // peerId -> Peer
+    this.hostId = null; // the first peer to join controls the room
+    this.router = router; // this meeting's mediasoup router
+    this.audioLevelObserver = audioLevelObserver; // active-speaker observer
   }
 
   addPeer(peer) {
     this.peers.set(peer.id, peer);
+    // First arrival becomes host; promotion on host-leave is handled below.
+    if (!this.hostId) this.hostId = peer.id;
   }
 
   getPeer(peerId) {
@@ -52,6 +59,16 @@ export class Room {
     const peer = this.peers.get(peerId);
     if (peer) peer.close();
     this.peers.delete(peerId);
+  }
+
+  // If the departing peer was the host, promote the oldest remaining peer.
+  // Returns the new hostId, null if the room emptied, or undefined if the host
+  // did not change (nothing to broadcast).
+  reassignHostIfNeeded(leftPeerId) {
+    if (this.hostId !== leftPeerId) return undefined;
+    // Map preserves insertion order, so the first key is the oldest peer.
+    this.hostId = this.peers.size ? this.peers.keys().next().value : null;
+    return this.hostId;
   }
 
   // Every producer in the room except the ones owned by `exceptPeerId`.
@@ -72,16 +89,73 @@ export class Room {
     }
     return list;
   }
+
+  // Tear down the meeting: close the router (cascades to all transports /
+  // producers / consumers) and drop the observer.
+  close() {
+    try {
+      this.router?.close();
+    } catch {
+      /* router may already be closed */
+    }
+    this.router = undefined;
+    this.audioLevelObserver = undefined;
+  }
 }
 
-// Stage 1 uses a single hardcoded room. Multi-room comes in stage 3.
+// Rooms are created on demand when a peer starts a meeting, and destroyed when
+// the last peer leaves. Each room owns its own router.
+import { createRouter } from './mediasoup.js';
+
 const rooms = new Map();
 
-export function getOrCreateRoom(roomId) {
-  let room = rooms.get(roomId);
-  if (!room) {
-    room = new Room(roomId);
-    rooms.set(roomId, room);
-  }
+export function getRoom(roomId) {
+  return rooms.get(roomId);
+}
+
+export function hasRoom(roomId) {
+  return rooms.has(roomId);
+}
+
+// Build a new room with its own router + active-speaker observer, and wire the
+// observer to broadcast active-speaker hints to that room's peers.
+export async function createRoom(roomId) {
+  if (rooms.has(roomId)) return rooms.get(roomId);
+  const { router, audioLevelObserver } = await createRouter();
+  const room = new Room(roomId, router, audioLevelObserver);
+  rooms.set(roomId, room);
+
+  const notify = (action, data) => {
+    for (const peer of room.peers.values()) {
+      if (peer.ws.readyState === peer.ws.OPEN) {
+        peer.ws.send(JSON.stringify({ action, data }));
+      }
+    }
+  };
+  audioLevelObserver.on('volumes', (volumes) => {
+    const { producer, volume } = volumes[0];
+    const peerId = producer.appData?.peerId;
+    if (peerId) notify('activeSpeaker', { peerId, volume });
+  });
+  audioLevelObserver.on('silence', () => {
+    notify('activeSpeaker', { peerId: null });
+  });
+
   return room;
+}
+
+export function deleteRoom(roomId) {
+  const room = rooms.get(roomId);
+  if (!room) return;
+  room.close();
+  rooms.delete(roomId);
+}
+
+// Generate a Tencent-style 9-digit numeric meeting id that isn't in use.
+export function generateMeetingId() {
+  let id;
+  do {
+    id = String(Math.floor(100000000 + Math.random() * 900000000));
+  } while (rooms.has(id));
+  return id;
 }

@@ -1,11 +1,10 @@
-// Thin wrapper around mediasoup: boot one worker + one router, and a helper to
-// create WebRtcTransports. Stage 2 will grow this into a multi-worker pool.
+// Thin wrapper around mediasoup: boot one shared worker, and create a router
+// (+ its own active-speaker observer) per meeting room. One worker can host
+// many routers; each router isolates one meeting's media.
 import * as mediasoup from 'mediasoup';
 import { config } from './config.js';
 
 let worker;
-let router;
-let audioLevelObserver;
 
 export async function startMediasoup() {
   worker = await mediasoup.createWorker({
@@ -21,33 +20,29 @@ export async function startMediasoup() {
     setTimeout(() => process.exit(1), 2000);
   });
 
-  router = await worker.createRouter({ mediaCodecs: config.router.mediaCodecs });
+  console.log(`[mediasoup] worker pid=${worker.pid} ready`);
+  return { worker };
+}
 
-  // Watches the loudest audio producer(s) in the router and emits 'volumes' /
-  // 'silence' events. We relay these to clients as active-speaker hints.
-  audioLevelObserver = await router.createAudioLevelObserver(
+// Create a fresh router (one per meeting) plus an audio-level observer scoped
+// to that router. Returned together so the room can own and later close them.
+export async function createRouter() {
+  if (!worker) throw new Error('worker not initialized');
+  const router = await worker.createRouter({
+    mediaCodecs: config.router.mediaCodecs,
+  });
+  // Watches the loudest audio producer(s) in this router and emits 'volumes' /
+  // 'silence' events. Relayed to that room's clients as active-speaker hints.
+  const audioLevelObserver = await router.createAudioLevelObserver(
     config.audioLevelObserver,
   );
-
-  console.log(
-    `[mediasoup] worker pid=${worker.pid} router=${router.id.slice(0, 8)} ready`,
-  );
-  return { worker, router, audioLevelObserver };
+  console.log(`[mediasoup] router ${router.id.slice(0, 8)} created`);
+  return { router, audioLevelObserver };
 }
 
-export function getRouter() {
-  if (!router) throw new Error('router not initialized');
-  return router;
-}
-
-export function getAudioLevelObserver() {
-  if (!audioLevelObserver) throw new Error('audioLevelObserver not initialized');
-  return audioLevelObserver;
-}
-
-// Create a WebRtcTransport and return both the transport and the params the
-// client needs to connect to it (id, ICE, DTLS).
-export async function createWebRtcTransport() {
+// Create a WebRtcTransport on the given room's router and return both the
+// transport and the params the client needs to connect to it (id, ICE, DTLS).
+export async function createWebRtcTransport(router) {
   const transport = await router.createWebRtcTransport({
     listenInfos: config.webRtcTransport.listenInfos,
     enableUdp: true,

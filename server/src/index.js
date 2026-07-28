@@ -20,18 +20,17 @@ import { randomUUID } from 'node:crypto';
 import { WebSocketServer } from 'ws';
 
 import { config } from './config.js';
+import { startMediasoup, createWebRtcTransport } from './mediasoup.js';
 import {
-  startMediasoup,
-  getRouter,
-  getAudioLevelObserver,
-  createWebRtcTransport,
-} from './mediasoup.js';
-import { getOrCreateRoom, Peer } from './room.js';
+  Peer,
+  getRoom,
+  hasRoom,
+  createRoom,
+  deleteRoom,
+  generateMeetingId,
+} from './room.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-
-// Stage 1: everyone lands in the same room.
-const ROOM_ID = 'demo';
 
 // ---- tiny WS helpers -------------------------------------------------------
 
@@ -62,12 +61,54 @@ function broadcast(room, exceptId, action, data) {
 // ---- request handlers ------------------------------------------------------
 
 const handlers = {
-  getRouterRtpCapabilities(peer, room, data) {
-    return getRouter().rtpCapabilities;
+  // Create or join a meeting. This must be the first request a peer makes; it
+  // returns the welcome payload (peerId, host, meeting id, RTP caps, roster).
+  //   create:true  -> mint a new meeting id + room and become host
+  //   create:false -> join an existing room, or error if it doesn't exist
+  async joinRoom(peer, _room, { roomId, create, displayName }) {
+    if (peer.room) throw new Error('already in a meeting');
+
+    let room;
+    if (create) {
+      const id = String(roomId || '').trim() || generateMeetingId();
+      room = await createRoom(id);
+    } else {
+      const id = String(roomId || '').trim();
+      if (!id || !hasRoom(id)) throw new Error('会议不存在');
+      room = getRoom(id);
+    }
+
+    peer.displayName = String(displayName || '').slice(0, 32) || peer.displayName;
+    room.addPeer(peer);
+    peer.room = room;
+
+    console.log(
+      `[ws] peer ${peer.id.slice(0, 8)} joined room ${room.id} (${room.peers.size} peer(s))`,
+    );
+
+    // Announce the newcomer to everyone already in this room.
+    broadcast(room, peer.id, 'peerJoined', {
+      peerId: peer.id,
+      displayName: peer.displayName,
+    });
+
+    return {
+      peerId: peer.id,
+      meetingId: room.id,
+      hostId: room.hostId,
+      routerRtpCapabilities: room.router.rtpCapabilities,
+      peers: [...room.peers.values()]
+        .filter((p) => p.id !== peer.id)
+        .map((p) => ({ peerId: p.id, displayName: p.displayName, handRaised: p.handRaised })),
+    };
+  },
+
+  getRouterRtpCapabilities(peer, room) {
+    return room.router.rtpCapabilities;
   },
 
   async createWebRtcTransport(peer, room, { direction }) {
-    const { transport, params } = await createWebRtcTransport();
+    const { transport, params } = await createWebRtcTransport(room.router);
     peer.addTransport(transport);
     // Log ICE/DTLS state transitions helps debugging the demo.
     transport.on('dtlsstatechange', (state) => {
@@ -97,10 +138,10 @@ const handlers = {
     });
     peer.addProducer(producer);
 
-    // Feed audio producers to the active-speaker observer.
+    // Feed audio producers to this room's active-speaker observer.
     if (kind === 'audio') {
       try {
-        await getAudioLevelObserver().addProducer({ producerId: producer.id });
+        await room.audioLevelObserver.addProducer({ producerId: producer.id });
       } catch {
         // Non-fatal: observer may reject if the producer closed immediately.
       }
@@ -152,7 +193,7 @@ const handlers = {
   },
 
   async consume(peer, room, { transportId, producerId, rtpCapabilities }) {
-    const router = getRouter();
+    const router = room.router;
     if (!router.canConsume({ producerId, rtpCapabilities })) {
       throw new Error(`cannot consume producer ${producerId}`);
     }
@@ -204,36 +245,41 @@ const handlers = {
     });
     return { displayName: peer.displayName };
   },
+
+  // Raise / lower hand. Broadcast the state so everyone can show a badge and
+  // the roster can surface who wants to speak.
+  raiseHand(peer, room, { raised }) {
+    peer.handRaised = !!raised;
+    broadcast(room, peer.id, 'handChanged', {
+      peerId: peer.id,
+      displayName: peer.displayName,
+      raised: peer.handRaised,
+    });
+    return { raised: peer.handRaised };
+  },
+
+  // Host-only: ask every other peer to mute their mic. Each client obeys by
+  // pausing its own mic producer, so their toolbar stays in sync. This is a
+  // request, not a hard cut — participants can unmute themselves afterwards,
+  // matching how consumer/producer toggles already work in this demo.
+  muteAll(peer, room) {
+    if (room.hostId !== peer.id) throw new Error('only the host can mute all');
+    broadcast(room, peer.id, 'mutedByHost', {
+      byName: peer.displayName,
+    });
+    return { muted: true };
+  },
 };
 
 // ---- connection lifecycle --------------------------------------------------
 
 function handleConnection(ws) {
   const peerId = randomUUID();
-  const room = getOrCreateRoom(ROOM_ID);
   const peer = new Peer(peerId, ws);
-  room.addPeer(peer);
+  // The peer is not in any room until it sends `joinRoom`. `peer.room` is set
+  // there and read by every subsequent handler.
 
-  console.log(`[ws] peer ${peerId.slice(0, 8)} joined (room has ${room.peers.size})`);
-
-  // Greet: hand over the peer's id, the router capabilities, and the current
-  // roster so the client can render existing participants immediately.
-  send(ws, {
-    action: 'welcome',
-    data: {
-      peerId,
-      routerRtpCapabilities: getRouter().rtpCapabilities,
-      peers: [...room.peers.values()]
-        .filter((p) => p.id !== peerId)
-        .map((p) => ({ peerId: p.id, displayName: p.displayName })),
-    },
-  });
-
-  // Announce the newcomer to everyone else.
-  broadcast(room, peerId, 'peerJoined', {
-    peerId,
-    displayName: peer.displayName,
-  });
+  console.log(`[ws] peer ${peerId.slice(0, 8)} connected`);
 
   ws.on('message', async (raw) => {
     let msg;
@@ -253,8 +299,14 @@ function handleConnection(ws) {
       return;
     }
 
+    // Every action except joinRoom requires the peer to already be in a room.
+    if (action !== 'joinRoom' && !peer.room) {
+      replyError(ws, id, 'not in a meeting');
+      return;
+    }
+
     try {
-      const result = await handler(peer, room, data || {});
+      const result = await handler(peer, peer.room, data || {});
       reply(ws, id, result);
     } catch (err) {
       console.error(`[ws] action ${action} failed:`, err.message);
@@ -263,11 +315,27 @@ function handleConnection(ws) {
   });
 
   ws.on('close', () => {
+    const room = peer.room;
+    if (!room) {
+      console.log(`[ws] peer ${peerId.slice(0, 8)} disconnected (no room)`);
+      return;
+    }
+    const wasHost = room.hostId === peerId;
     room.removePeer(peerId);
+    // Reassign the host from the remaining peers if the host just left.
+    const newHostId = wasHost ? room.reassignHostIfNeeded(peerId) : undefined;
     broadcast(room, peerId, 'peerLeft', { peerId });
+    if (newHostId) {
+      broadcastAll(room, 'hostChanged', { hostId: newHostId });
+    }
     console.log(
-      `[ws] peer ${peerId.slice(0, 8)} left (room has ${room.peers.size})`,
+      `[ws] peer ${peerId.slice(0, 8)} left room ${room.id} (${room.peers.size} left)`,
     );
+    // Last one out ends the meeting: close the router and drop the room.
+    if (room.peers.size === 0) {
+      deleteRoom(room.id);
+      console.log(`[ws] room ${room.id} ended (empty)`);
+    }
   });
 }
 
@@ -325,19 +393,8 @@ function broadcastAll(room, action, data) {
 async function main() {
   await startMediasoup();
 
-  // Relay active-speaker events to the room. `volumes` carries the loudest
-  // producer; `silence` means nobody is above threshold.
-  const observer = getAudioLevelObserver();
-  observer.on('volumes', (volumes) => {
-    const room = getOrCreateRoom(ROOM_ID);
-    const { producer, volume } = volumes[0];
-    const peerId = producer.appData?.peerId;
-    if (peerId) broadcastAll(room, 'activeSpeaker', { peerId, volume });
-  });
-  observer.on('silence', () => {
-    const room = getOrCreateRoom(ROOM_ID);
-    broadcastAll(room, 'activeSpeaker', { peerId: null });
-  });
+  // Active-speaker relaying is wired per-room in createRoom(), since each
+  // meeting has its own router + audio-level observer.
 
   const server = http.createServer(serveStatic);
   const wss = new WebSocketServer({ server, path: '/ws' });

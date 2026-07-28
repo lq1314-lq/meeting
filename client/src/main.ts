@@ -27,22 +27,108 @@ const CAM_ENCODINGS: RTCRtpEncodingParameters[] = [
 ];
 
 // --- DOM ---
-const nameInput = document.getElementById('name') as HTMLInputElement;
-const joinBtn = document.getElementById('joinBtn') as HTMLButtonElement;
+// Home screen + join/create modals.
+const homeScreen = document.getElementById('home') as HTMLDivElement;
+const cardJoin = document.getElementById('cardJoin') as HTMLButtonElement;
+const cardQuick = document.getElementById('cardQuick') as HTMLButtonElement;
+const cardSchedule = document.getElementById('cardSchedule') as HTMLButtonElement;
+const cardShare = document.getElementById('cardShare') as HTMLButtonElement;
+const joinModal = document.getElementById('joinModal') as HTMLDivElement;
+const joinModalClose = document.getElementById('joinModalClose') as HTMLButtonElement;
+const joinRoomId = document.getElementById('joinRoomId') as HTMLInputElement;
+const joinName = document.getElementById('joinName') as HTMLInputElement;
+const joinConfirm = document.getElementById('joinConfirm') as HTMLButtonElement;
+const createModal = document.getElementById('createModal') as HTMLDivElement;
+const createModalClose = document.getElementById('createModalClose') as HTMLButtonElement;
+const createTitle = document.getElementById('createTitle') as HTMLSpanElement;
+const createName = document.getElementById('createName') as HTMLInputElement;
+const createConfirm = document.getElementById('createConfirm') as HTMLButtonElement;
+const meetingIdEl = document.getElementById('meetingId') as HTMLSpanElement;
 const camBtn = document.getElementById('camBtn') as HTMLButtonElement;
+const camLabel = document.getElementById('camLabel') as HTMLSpanElement;
 const micBtn = document.getElementById('micBtn') as HTMLButtonElement;
+const micLabel = document.getElementById('micLabel') as HTMLSpanElement;
 const screenBtn = document.getElementById('screenBtn') as HTMLButtonElement;
+const screenLabel = document.getElementById('screenLabel') as HTMLSpanElement;
 const statusEl = document.getElementById('status') as HTMLSpanElement;
+const timerEl = document.getElementById('timer') as HTMLSpanElement;
 const grid = document.getElementById('grid') as HTMLDivElement;
+const chatPanel = document.getElementById('chat') as HTMLElement;
+const chatBtn = document.getElementById('chatBtn') as HTMLButtonElement;
+const chatClose = document.getElementById('chatClose') as HTMLButtonElement;
 const chatLog = document.getElementById('chatLog') as HTMLDivElement;
 const chatInput = document.getElementById('chatInput') as HTMLInputElement;
 const chatSend = document.getElementById('chatSend') as HTMLButtonElement;
+const membersLabel = document.getElementById('membersLabel') as HTMLSpanElement;
+const leaveBtn = document.getElementById('leaveBtn') as HTMLButtonElement;
+const speakingBanner = document.getElementById('speaking-banner') as HTMLDivElement;
 
-nameInput.value = 'user-' + Math.floor(Math.random() * 1000);
+// New controls (top bar + toolbar extras).
+const layoutBtn = document.getElementById('layoutBtn') as HTMLButtonElement;
+const layoutLabel = document.getElementById('layoutLabel') as HTMLSpanElement;
+const hostBtn = document.getElementById('hostBtn') as HTMLButtonElement;
+const settingsBtn = document.getElementById('settingsBtn') as HTMLButtonElement;
+const fullscreenBtn = document.getElementById('fullscreenBtn') as HTMLButtonElement;
+const handBtn = document.querySelector('.hand-btn') as HTMLButtonElement;
+const sayInput = document.querySelector('.say-input') as HTMLInputElement;
+const inviteBtn = document.getElementById('inviteBtn') as HTMLButtonElement;
+const membersBtn = document.getElementById('membersBtn') as HTMLButtonElement;
+const recordBtn = document.getElementById('recordBtn') as HTMLButtonElement;
+const appsBtn = document.getElementById('appsBtn') as HTMLButtonElement;
+const membersPanel = document.getElementById('members') as HTMLElement;
+const membersClose = document.getElementById('membersClose') as HTMLButtonElement;
+const membersTitle = document.getElementById('membersTitle') as HTMLSpanElement;
+const memberList = document.getElementById('memberList') as HTMLDivElement;
+const settingsModal = document.getElementById('settingsModal') as HTMLDivElement;
+const settingsClose = document.getElementById('settingsClose') as HTMLButtonElement;
+const camSelect = document.getElementById('camSelect') as HTMLSelectElement;
+const micSelect = document.getElementById('micSelect') as HTMLSelectElement;
+const spkSelect = document.getElementById('spkSelect') as HTMLSelectElement;
+const toastEl = document.getElementById('toast') as HTMLDivElement;
+
+// Our display name, chosen on the home screen. Defaulted for convenience.
+let myName = 'user-' + Math.floor(Math.random() * 1000);
+const myLabel = (): string => myName + ' (我)';
+
+// Roster count: at least ourselves once joined.
+let memberCount = 1;
+function setMemberCount(n: number): void {
+  memberCount = Math.max(1, n);
+  membersLabel.textContent = `成员(${memberCount})`;
+  renderMemberList();
+}
+
+// Peers who currently have a raised hand (peerId set). Our own hand is tracked
+// separately via `myHandRaised`.
+const raisedHands = new Set<string>();
+let myHandRaised = false;
+
+// Transient toast message at the bottom of the stage.
+let toastTimer: ReturnType<typeof setTimeout> | undefined;
+function showToast(text: string): void {
+  toastEl.textContent = text;
+  toastEl.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2200);
+}
+
+// Meeting timer, started once we've joined.
+let timerStart = 0;
+let timerInterval: ReturnType<typeof setInterval> | undefined;
+function startTimer(): void {
+  timerStart = Date.now();
+  timerInterval = setInterval(() => {
+    const s = Math.floor((Date.now() - timerStart) / 1000);
+    const mm = String(Math.floor(s / 60)).padStart(2, '0');
+    const ss = String(s % 60).padStart(2, '0');
+    timerEl.textContent = `${mm}:${ss}`;
+  }, 1000);
+}
 
 // --- state ---
 let device: Device;
 let myPeerId = '';
+let hostId = '';
 let sendTransport: msTypes.Transport;
 let recvTransport: msTypes.Transport;
 let localStream: MediaStream;
@@ -55,19 +141,12 @@ let screenStream: MediaStream | undefined;
 const producerInfo = new Map<string, { peerId: string; mediaType: string }>();
 const peerLabels = new Map<string, string>();
 
-// Resolves once the `welcome` message arrives, so join() can await it.
-let onWelcome: (data: any) => void;
-const welcomePromise = new Promise<any>((resolve) => {
-  onWelcome = resolve;
-});
-
 const signaling = new Signaling(handleNotification);
 
 function setStatus(text: string): void {
   statusEl.textContent = text;
 }
 
-joinBtn.onclick = join;
 camBtn.onclick = toggleCam;
 micBtn.onclick = toggleMic;
 screenBtn.onclick = toggleScreen;
@@ -76,22 +155,379 @@ chatInput.onkeydown = (e) => {
   if (e.key === 'Enter') sendChat();
 };
 
-async function join(): Promise<void> {
-  joinBtn.disabled = true;
+// --- home screen: join vs create ---
+// 加入会议 -> ask for a meeting id, then join an existing room.
+cardJoin.onclick = () => openJoinModal();
+// 快速会议 -> create a new meeting and enter it.
+cardQuick.onclick = () => openCreateModal('快速会议', false);
+// 共享屏幕 -> create a new meeting and immediately start screen sharing.
+cardShare.onclick = () => openCreateModal('共享屏幕', true);
+// 预定会议 -> no scheduling backend in this demo.
+cardSchedule.onclick = () => showToast('预定会议：本演示版暂未开放');
+
+function openJoinModal(prefillId = ''): void {
+  joinRoomId.value = prefillId;
+  joinName.value = myName;
+  joinModal.classList.remove('hidden');
+  (prefillId ? joinName : joinRoomId).focus();
+}
+joinModalClose.onclick = () => joinModal.classList.add('hidden');
+joinModal.onclick = (e) => {
+  if (e.target === joinModal) joinModal.classList.add('hidden');
+};
+joinConfirm.onclick = () => submitJoin();
+joinRoomId.onkeydown = (e) => {
+  if (e.key === 'Enter') submitJoin();
+};
+joinName.onkeydown = (e) => {
+  if (e.key === 'Enter') submitJoin();
+};
+function submitJoin(): void {
+  const roomId = joinRoomId.value.trim();
+  if (!roomId) {
+    showToast('请输入会议号');
+    joinRoomId.focus();
+    return;
+  }
+  myName = joinName.value.trim() || myName;
+  joinModal.classList.add('hidden');
+  enterMeeting({ roomId, create: false });
+}
+
+// Create-meeting modal is shared by 快速会议 and 共享屏幕; `autoShare` decides
+// whether we start screen sharing right after entering.
+let createAutoShare = false;
+function openCreateModal(title: string, autoShare: boolean): void {
+  createAutoShare = autoShare;
+  createTitle.textContent = title;
+  createName.value = myName;
+  createModal.classList.remove('hidden');
+  createName.focus();
+}
+createModalClose.onclick = () => createModal.classList.add('hidden');
+createModal.onclick = (e) => {
+  if (e.target === createModal) createModal.classList.add('hidden');
+};
+createConfirm.onclick = () => submitCreate();
+createName.onkeydown = (e) => {
+  if (e.key === 'Enter') submitCreate();
+};
+function submitCreate(): void {
+  myName = createName.value.trim() || myName;
+  const autoShare = createAutoShare;
+  createModal.classList.add('hidden');
+  enterMeeting({ create: true, autoShare });
+}
+
+// Click the meeting id in the top bar to copy it.
+meetingIdEl.onclick = async () => {
+  const id = meetingIdEl.dataset.id || '';
+  if (!id) return;
+  try {
+    await navigator.clipboard.writeText(id);
+    showToast('会议号已复制');
+  } catch {
+    prompt('会议号：', id);
+  }
+};
+
+// Chat panel is toggled from the toolbar; the panel header can close it.
+chatBtn.onclick = () => toggleChat();
+chatClose.onclick = () => toggleChat(false);
+function toggleChat(force?: boolean): void {
+  const show = force ?? chatPanel.classList.contains('hidden');
+  chatPanel.classList.toggle('hidden', !show);
+  chatBtn.classList.toggle('active', show);
+}
+
+leaveBtn.onclick = () => {
+  if (!confirm('确定要离开会议吗？')) return;
+  // Full reload is the simplest clean teardown of all media + transports.
+  // Land back on the home screen (drop any ?room deep-link param).
+  location.href = location.origin + location.pathname;
+};
+
+// --- layout toggle (grid <-> spotlight) ---
+let spotlight = false;
+layoutBtn.onclick = () => {
+  spotlight = !spotlight;
+  grid.classList.toggle('spotlight', spotlight);
+  layoutLabel.textContent = spotlight ? '演讲者视图' : '宫格布局';
+  if (spotlight) applySpotlight();
+};
+
+// In spotlight mode, promote the active speaker (or first tile) to the big slot.
+function applySpotlight(peerId?: string | null): void {
+  if (!spotlight) return;
+  for (const el of grid.querySelectorAll('.tile.spotlighted')) {
+    el.classList.remove('spotlighted');
+  }
+  let target: HTMLElement | null = null;
+  if (peerId) {
+    target =
+      document.getElementById(peerId === myPeerId ? 'local-cam' : `peer-${peerId}-cam`);
+  }
+  // Prefer any active screen share, else the requested/first tile.
+  const screenTile = grid.querySelector('.tile.screen') as HTMLElement | null;
+  target = screenTile || target || (grid.querySelector('.tile') as HTMLElement | null);
+  target?.classList.add('spotlighted');
+}
+
+// --- fullscreen ---
+fullscreenBtn.onclick = () => {
+  if (document.fullscreenElement) {
+    document.exitFullscreen().catch(() => {});
+  } else {
+    document.documentElement.requestFullscreen().catch(() => {});
+  }
+};
+
+// --- host tools: one-click mute-all ---
+hostBtn.onclick = () => {
+  if (hostId !== myPeerId) {
+    showToast('只有主持人可以使用该功能');
+    return;
+  }
+  if (memberCount <= 1) {
+    showToast('当前没有其他参会者');
+    return;
+  }
+  if (!confirm('确定要将全体成员静音吗？')) return;
+  signaling.request('muteAll').catch(console.error);
+  showToast('已请求全体静音');
+};
+
+// Reflect whether we're the host on the 主持人工具 button. Non-hosts see it
+// dimmed and get a hint if they click.
+function updateHostUI(): void {
+  const isHost = hostId === myPeerId;
+  hostBtn.classList.toggle('active', isHost);
+  hostBtn.title = isHost ? '主持人工具：一键全员静音' : '仅主持人可用';
+}
+
+// A host asked everyone to mute. Pause our own mic (if we have one and it's
+// live) so the toolbar state stays truthful.
+async function applyHostMute(byName: string): Promise<void> {
+  if (micProducer && !micProducer.paused) {
+    await micProducer.pause();
+    updateMicButton();
+  }
+  showToast(`${byName || '主持人'} 已将全体静音`);
+}
+
+// --- settings modal ---
+settingsBtn.onclick = () => openSettings();
+settingsClose.onclick = () => settingsModal.classList.add('hidden');
+settingsModal.onclick = (e) => {
+  if (e.target === settingsModal) settingsModal.classList.add('hidden');
+};
+async function openSettings(): Promise<void> {
+  settingsModal.classList.remove('hidden');
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    fillDeviceSelect(camSelect, devices, 'videoinput', '摄像头');
+    fillDeviceSelect(micSelect, devices, 'audioinput', '麦克风');
+    fillDeviceSelect(spkSelect, devices, 'audiooutput', '扬声器');
+  } catch {
+    /* enumeration may fail without permissions */
+  }
+}
+function fillDeviceSelect(
+  sel: HTMLSelectElement,
+  devices: MediaDeviceInfo[],
+  kind: MediaDeviceKind,
+  fallback: string,
+): void {
+  const items = devices.filter((d) => d.kind === kind);
+  sel.innerHTML = '';
+  if (items.length === 0) {
+    sel.innerHTML = `<option>无可用${fallback}</option>`;
+    return;
+  }
+  for (const d of items) {
+    const opt = document.createElement('option');
+    opt.value = d.deviceId;
+    opt.textContent = d.label || `${fallback} ${sel.length + 1}`;
+    sel.appendChild(opt);
+  }
+}
+
+// --- raise hand ---
+handBtn.onclick = () => {
+  myHandRaised = !myHandRaised;
+  handBtn.classList.toggle('active', myHandRaised);
+  signaling.request('raiseHand', { raised: myHandRaised }).catch(console.error);
+  setTileHand('local-cam', myHandRaised);
+  showToast(myHandRaised ? '你举手了' : '你已放下手');
+  renderMemberList();
+};
+
+// --- quick "say something" -> reuses the chat channel ---
+sayInput.onkeydown = (e) => {
+  if (e.key !== 'Enter') return;
+  const text = sayInput.value.trim();
+  if (!text) return;
+  signaling.request('chatMessage', { text }).catch(console.error);
+  addChatMessage(myLabel(), text, true);
+  sayInput.value = '';
+  showToast('已发送到聊天');
+};
+
+// --- invite: copy a deep link that opens the join modal prefilled ---
+inviteBtn.onclick = async () => {
+  const id = meetingIdEl.dataset.id || '';
+  const url = new URL(location.href);
+  url.searchParams.set('room', id);
+  const link = url.toString();
+  const text = id ? `邀请你加入会议\n会议号：${id}\n链接：${link}` : link;
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast('邀请信息已复制到剪贴板');
+  } catch {
+    prompt('复制邀请信息：', text);
+  }
+};
+
+// --- members panel ---
+membersBtn.onclick = () => toggleMembers();
+membersClose.onclick = () => toggleMembers(false);
+function toggleMembers(force?: boolean): void {
+  const show = force ?? membersPanel.classList.contains('hidden');
+  membersPanel.classList.toggle('hidden', !show);
+  membersBtn.classList.toggle('active', show);
+  if (show) renderMemberList();
+}
+
+function renderMemberList(): void {
+  if (!memberList) return;
+  membersTitle.textContent = `成员 (${memberCount})`;
+  memberList.innerHTML = '';
+  // Self first, then the other peers. The host gets a 主持人 tag.
+  const meIsHost = hostId === myPeerId;
+  memberList.appendChild(memberRow(myLabel(), meIsHost ? '主持人' : '', myHandRaised));
+  for (const [peerId, name] of peerLabels) {
+    memberList.appendChild(memberRow(name, hostId === peerId ? '主持人' : '', raisedHands.has(peerId)));
+  }
+}
+function memberRow(name: string, tag: string, hand: boolean): HTMLDivElement {
+  const row = document.createElement('div');
+  row.className = 'member-row';
+  const circle = document.createElement('div');
+  circle.className = 'm-circle';
+  circle.textContent = firstChar(name);
+  const nameEl = document.createElement('div');
+  nameEl.className = 'm-name';
+  nameEl.textContent = name;
+  row.appendChild(circle);
+  row.appendChild(nameEl);
+  if (tag) {
+    const tagEl = document.createElement('span');
+    tagEl.className = 'm-tag';
+    tagEl.textContent = tag;
+    row.appendChild(tagEl);
+  }
+  if (hand) {
+    const handEl = document.createElement('span');
+    handEl.className = 'm-hand';
+    handEl.innerHTML =
+      '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M18 11V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2M14 10V4a2 2 0 0 0-2-2 2 2 0 0 0-2 2v2M10 10.5V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2v8" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>';
+    row.appendChild(handEl);
+  }
+  return row;
+}
+
+// --- record (local MediaRecorder of our own stream) ---
+let mediaRecorder: MediaRecorder | undefined;
+let recordedChunks: Blob[] = [];
+recordBtn.onclick = () => {
+  if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+    mediaRecorder.stop();
+    return;
+  }
+  startRecording();
+};
+function startRecording(): void {
+  if (!localStream || localStream.getTracks().length === 0) {
+    showToast('没有可录制的本地音视频');
+    return;
+  }
+  try {
+    recordedChunks = [];
+    mediaRecorder = new MediaRecorder(localStream);
+  } catch {
+    showToast('当前浏览器不支持录制');
+    return;
+  }
+  mediaRecorder.ondataavailable = (e) => {
+    if (e.data.size > 0) recordedChunks.push(e.data);
+  };
+  mediaRecorder.onstop = () => {
+    const blob = new Blob(recordedChunks, { type: recordedChunks[0]?.type || 'video/webm' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `meeting-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.webm`;
+    a.click();
+    URL.revokeObjectURL(url);
+    recordBtn.classList.remove('recording');
+    showToast('录制已保存');
+  };
+  mediaRecorder.start();
+  recordBtn.classList.add('recording');
+  showToast('开始录制本地画面');
+}
+
+// --- apps (placeholder) ---
+appsBtn.onclick = () => showToast('应用中心：本演示版暂未开放');
+
+// Mark/unmark a raised-hand badge on a tile.
+function setTileHand(tileId: string, raised: boolean): void {
+  const tile = document.getElementById(tileId);
+  if (!tile) return;
+  tile.classList.toggle('hand-raised', raised);
+  if (raised && !tile.querySelector('.hand-badge')) {
+    const badge = document.createElement('div');
+    badge.className = 'hand-badge';
+    badge.innerHTML =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 11V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2M14 10V4a2 2 0 0 0-2-2 2 2 0 0 0-2 2v2M10 10.5V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></svg>';
+    tile.appendChild(badge);
+  }
+}
+
+// Connect, join (or create) the room, publish local media, and swap the home
+// screen for the meeting UI. Errors (e.g. 会议不存在) leave the home screen up.
+interface EnterOpts {
+  roomId?: string;
+  create: boolean;
+  autoShare?: boolean;
+}
+let entering = false;
+async function enterMeeting(opts: EnterOpts): Promise<void> {
+  if (entering) return;
+  entering = true;
   setStatus('连接中…');
 
   try {
     await signaling.connect(WS_URL);
 
-    // 1. Wait for the server greeting: peerId + router capabilities + roster.
-    const welcome = await welcomePromise;
+    // 1. Ask the server to create or join the room. The reply is our welcome:
+    //    peerId, meeting id, host, router capabilities, and the current roster.
+    const welcome = await signaling.request('joinRoom', {
+      roomId: opts.roomId,
+      create: opts.create,
+      displayName: myName,
+    });
     myPeerId = welcome.peerId;
+    hostId = welcome.hostId || '';
+    for (const p of welcome.peers || []) {
+      peerLabels.set(p.peerId, p.displayName);
+      if (p.handRaised) raisedHands.add(p.peerId);
+    }
+    showMeetingId(welcome.meetingId);
 
     // 2. Load a mediasoup Device with the router's RTP capabilities.
     device = new Device();
     await device.load({ routerRtpCapabilities: welcome.routerRtpCapabilities });
-
-    await signaling.request('setDisplayName', { displayName: nameInput.value });
 
     // 3. Capture local camera + mic, degrading gracefully. Machines without a
     //    webcam (or with a blocked one) should still join with mic only, or
@@ -99,7 +535,7 @@ async function join(): Promise<void> {
     //    and fall back to audio-only if the combined request fails.
     localStream = await captureLocalMedia();
     if (localStream.getTracks().length > 0) {
-      addTile('local-cam', nameInput.value + ' (我)', localStream, true, 'cam');
+      addTile('local-cam', myLabel(), localStream, true, 'cam');
     }
 
     // 4. Create send + recv transports.
@@ -137,13 +573,49 @@ async function join(): Promise<void> {
     screenBtn.disabled = false; // screen share works even without cam/mic
     chatInput.disabled = false;
     chatSend.disabled = false;
+
+    // Reflect initial toggle state on the buttons.
+    updateCamButton();
+    updateMicButton();
+    updateHostUI();
+
+    // Enter the meeting room UI: drop the home screen and start the clock.
+    homeScreen.classList.add('hidden');
+    startTimer();
+    setMemberCount(1 + peerLabels.size);
+
     // Keep the view-only status if capture produced nothing.
     if (camProducer || micProducer) setStatus('已连接');
+
+    // 共享屏幕 card: kick off screen sharing right after entering.
+    if (opts.autoShare) toggleScreen().catch(console.error);
   } catch (err) {
     console.error(err);
-    setStatus('失败: ' + (err as Error).message);
-    joinBtn.disabled = false;
+    const msg = (err as Error).message;
+    setStatus('未连接');
+    showToast(msg === '会议不存在' ? '会议不存在，请检查会议号' : '进入会议失败: ' + msg);
+    // Drop the half-open socket so the next attempt starts clean.
+    signaling.close();
+    resetMeetingState();
+  } finally {
+    entering = false;
   }
+}
+
+// Show the meeting id chip in the top bar and stash it for copy/invite.
+function showMeetingId(id: string): void {
+  if (!id) return;
+  meetingIdEl.textContent = `会议号 ${id}`;
+  meetingIdEl.dataset.id = id;
+  meetingIdEl.classList.remove('hidden');
+}
+
+// Clear per-meeting state after a failed entry so a retry is clean.
+function resetMeetingState(): void {
+  myPeerId = '';
+  hostId = '';
+  peerLabels.clear();
+  raisedHands.clear();
 }
 
 // Capture local media, tolerant of missing/blocked devices. Returns a stream
@@ -255,27 +727,37 @@ async function consume(producerId: string): Promise<void> {
     stream = new MediaStream();
     const base = peerLabels.get(info.peerId) || info.peerId.slice(0, 8);
     addTile(tileId, isScreen ? base + ' 的屏幕' : base, stream, false, isScreen ? 'screen' : 'cam');
+    // Restore a raised-hand badge if this peer already had a hand up.
+    if (!isScreen && raisedHands.has(info.peerId)) setTileHand(tileId, true);
   }
   stream.addTrack(consumer.track);
   refreshTile(tileId);
+  applySpotlight();
 
   await signaling.request('resumeConsumer', { consumerId: data.id });
 }
 
 function handleNotification(action: string, data: any): void {
   switch (action) {
-    case 'welcome':
-      for (const p of data.peers || []) peerLabels.set(p.peerId, p.displayName);
-      onWelcome(data);
+    case 'hostChanged':
+      hostId = data.hostId || '';
+      updateHostUI();
+      if (hostId === myPeerId) showToast('你已成为主持人');
+      renderMemberList();
+      break;
+    case 'mutedByHost':
+      applyHostMute(data.byName);
       break;
     case 'peerJoined':
       peerLabels.set(data.peerId, data.displayName);
+      setMemberCount(1 + peerLabels.size);
       setStatus(`已连接 — ${data.displayName} 加入`);
       addSystemMessage(`${data.displayName} 加入了会议`);
       break;
     case 'peerUpdated':
       peerLabels.set(data.peerId, data.displayName);
       updateTileLabel(`peer-${data.peerId}-cam`, data.displayName);
+      renderMemberList();
       break;
     case 'newProducer':
       producerInfo.set(data.producerId, {
@@ -291,12 +773,22 @@ function handleNotification(action: string, data: any): void {
     case 'peerLeft':
       removeTile(`peer-${data.peerId}-cam`);
       removeTile(`peer-${data.peerId}-screen`);
+      peerLabels.delete(data.peerId);
+      raisedHands.delete(data.peerId);
+      setMemberCount(1 + peerLabels.size);
       break;
     case 'activeSpeaker':
       highlightSpeaker(data.peerId);
       break;
     case 'chatMessage':
       addChatMessage(data.displayName, data.text);
+      break;
+    case 'handChanged':
+      if (data.raised) raisedHands.add(data.peerId);
+      else raisedHands.delete(data.peerId);
+      setTileHand(`peer-${data.peerId}-cam`, data.raised);
+      if (data.raised) showToast(`${data.displayName} 举手了`);
+      renderMemberList();
       break;
     case 'consumerClosed':
       break; // covered by producerClosed / peerLeft
@@ -316,30 +808,35 @@ function handleProducerClosed(data: { producerId: string; peerId: string; mediaT
 }
 
 // --- camera / mic toggles ---
+// Button label mirrors Tencent Meeting: shows the action you can take next.
+// paused (off) -> "开启视频" / "解除静音"; live (on) -> "停止视频" / "静音".
+function updateCamButton(): void {
+  const on = !!camProducer && !camProducer.paused;
+  camLabel.textContent = on ? '停止视频' : '开启视频';
+  camBtn.classList.toggle('warn', !on);
+  // reflect no-video state on our own tile
+  const tile = document.getElementById('local-cam');
+  tile?.classList.toggle('has-video', on);
+}
+
+function updateMicButton(): void {
+  const on = !!micProducer && !micProducer.paused;
+  micLabel.textContent = on ? '静音' : '解除静音';
+  micBtn.classList.toggle('warn', !on);
+}
+
 async function toggleCam(): Promise<void> {
   if (!camProducer) return;
-  if (camProducer.paused) {
-    await camProducer.resume();
-    camBtn.textContent = '关闭摄像头';
-    camBtn.classList.remove('off');
-  } else {
-    await camProducer.pause();
-    camBtn.textContent = '开启摄像头';
-    camBtn.classList.add('off');
-  }
+  if (camProducer.paused) await camProducer.resume();
+  else await camProducer.pause();
+  updateCamButton();
 }
 
 async function toggleMic(): Promise<void> {
   if (!micProducer) return;
-  if (micProducer.paused) {
-    await micProducer.resume();
-    micBtn.textContent = '关闭麦克风';
-    micBtn.classList.remove('off');
-  } else {
-    await micProducer.pause();
-    micBtn.textContent = '开启麦克风';
-    micBtn.classList.add('off');
-  }
+  if (micProducer.paused) await micProducer.resume();
+  else await micProducer.pause();
+  updateMicButton();
 }
 
 // --- screen share ---
@@ -371,8 +868,8 @@ async function toggleScreen(): Promise<void> {
   track.onended = () => stopScreen();
 
   addTile('local-screen', '我的屏幕', screenStream, true, 'screen');
-  screenBtn.textContent = '停止共享';
-  screenBtn.classList.add('off');
+  screenLabel.textContent = '停止共享';
+  screenBtn.classList.add('active');
 }
 
 async function stopScreen(): Promise<void> {
@@ -384,8 +881,8 @@ async function stopScreen(): Promise<void> {
   screenStream?.getTracks().forEach((t) => t.stop());
   screenStream = undefined;
   removeTile('local-screen');
-  screenBtn.textContent = '共享屏幕';
-  screenBtn.classList.remove('off');
+  screenLabel.textContent = '共享屏幕';
+  screenBtn.classList.remove('active');
 }
 
 // --- chat ---
@@ -393,7 +890,7 @@ function sendChat(): void {
   const text = chatInput.value.trim();
   if (!text) return;
   signaling.request('chatMessage', { text }).catch(console.error);
-  addChatMessage(nameInput.value + ' (我)', text);
+  addChatMessage(myLabel(), text, true);
   chatInput.value = '';
 }
 
@@ -402,9 +899,17 @@ function highlightSpeaker(peerId: string | null): void {
   for (const el of grid.querySelectorAll('.tile.speaking')) {
     el.classList.remove('speaking');
   }
-  if (!peerId) return;
-  const tile = document.getElementById(`peer-${peerId}-cam`);
+  if (!peerId) {
+    speakingBanner.textContent = '正在讲话:';
+    return;
+  }
+  const isMe = peerId === myPeerId;
+  const tileId = isMe ? 'local-cam' : `peer-${peerId}-cam`;
+  const tile = document.getElementById(tileId);
   tile?.classList.add('speaking');
+  const name = isMe ? myLabel() : peerLabels.get(peerId) || peerId.slice(0, 8);
+  speakingBanner.textContent = `正在讲话: ${name}`;
+  applySpotlight(peerId);
 }
 
 // --- video tile management ---
@@ -425,17 +930,52 @@ function addTile(
     grid.appendChild(tile);
   }
   tile.className = 'tile ' + variant;
+  tile.innerHTML = '';
+
   const video = document.createElement('video');
   video.autoplay = true;
   video.playsInline = true;
   video.muted = muted; // local streams must be muted to avoid echo
   video.srcObject = stream;
-  tile.innerHTML = '';
   tile.appendChild(video);
+
+  // Avatar placeholder shown (via CSS) whenever the tile has no live video.
+  const avatar = document.createElement('div');
+  avatar.className = 'avatar';
+  const circle = document.createElement('div');
+  circle.className = 'circle';
+  circle.textContent = firstChar(label);
+  const nameEl = document.createElement('div');
+  nameEl.className = 'name';
+  nameEl.textContent = label;
+  avatar.appendChild(circle);
+  avatar.appendChild(nameEl);
+  tile.appendChild(avatar);
+
+  // Corner label (shown over live video).
   const labelEl = document.createElement('div');
   labelEl.className = 'label';
   labelEl.textContent = label;
   tile.appendChild(labelEl);
+
+  updateTileVideoState(id);
+}
+
+// Take the first visible character for the avatar circle, skipping spaces.
+function firstChar(label: string): string {
+  const trimmed = label.trim();
+  return trimmed ? [...trimmed][0].toUpperCase() : '?';
+}
+
+// Toggle `has-video` based on whether the tile's stream carries a live,
+// unmuted video track. Drives the avatar-vs-video display in CSS.
+function updateTileVideoState(id: string): void {
+  const tile = document.getElementById(id);
+  const stream = tileStreams.get(id);
+  if (!tile || !stream) return;
+  const track = stream.getVideoTracks()[0];
+  const live = !!track && track.readyState === 'live' && track.enabled;
+  tile.classList.toggle('has-video', live);
 }
 
 function getTileStream(id: string): MediaStream | undefined {
@@ -447,6 +987,7 @@ function refreshTile(id: string): void {
   const tile = document.getElementById(id);
   const video = tile?.querySelector('video');
   if (stream && video) (video as HTMLVideoElement).srcObject = stream;
+  updateTileVideoState(id);
 }
 
 function updateTileLabel(id: string, label: string): void {
@@ -460,16 +1001,17 @@ function removeTile(id: string): void {
 }
 
 // --- chat rendering (textContent only — never innerHTML — to avoid XSS) ---
-function addChatMessage(from: string, text: string): void {
+function addChatMessage(from: string, text: string, mine = false): void {
   const msg = document.createElement('div');
-  msg.className = 'msg';
+  msg.className = mine ? 'msg mine' : 'msg';
   const fromEl = document.createElement('span');
   fromEl.className = 'from';
   fromEl.textContent = from;
-  const textEl = document.createElement('span');
-  textEl.textContent = text;
+  const bodyEl = document.createElement('span');
+  bodyEl.className = 'body';
+  bodyEl.textContent = text;
   msg.appendChild(fromEl);
-  msg.appendChild(textEl);
+  msg.appendChild(bodyEl);
   chatLog.appendChild(msg);
   chatLog.scrollTop = chatLog.scrollHeight;
 }
@@ -481,3 +1023,23 @@ function addSystemMessage(text: string): void {
   chatLog.appendChild(msg);
   chatLog.scrollTop = chatLog.scrollHeight;
 }
+
+// --- home screen init ---
+function initHome(): void {
+  // Fill today's date on the right-hand panel (matches the reference layout).
+  const now = new Date();
+  const bigDate = document.getElementById('homeBigDate');
+  const dayLabel = document.getElementById('homeDayLabel');
+  if (bigDate) bigDate.textContent = `${now.getMonth() + 1}月${now.getDate()}日`;
+  if (dayLabel) {
+    const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+    dayLabel.textContent = `${weekdays[now.getDay()]} ${now.getMonth() + 1}月${now.getDate()}日`;
+  }
+  const railAvatar = document.getElementById('railAvatar');
+  if (railAvatar) railAvatar.textContent = firstChar(myName);
+
+  // Deep link: ?room=<id> opens the join modal prefilled with that id.
+  const room = new URLSearchParams(location.search).get('room');
+  if (room) openJoinModal(room);
+}
+initHome();
