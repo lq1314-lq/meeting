@@ -87,4 +87,22 @@ export const config = {
 
   numWorkers: Number(process.env.NUM_WORKERS) || 1, // stage 1: keep it at 1
   cpuCount: os.cpus().length,
+
+  // Stage-3 JWT signaling auth. The server signs a token on joinRoom and
+  // verifies it on every later request. In production, JWT_SECRET MUST be set
+  // to a strong random value; the dev default below is only for local demos and
+  // triggers a startup warning so it can't be shipped by accident.
+  auth: {
+    jwtSecret: process.env.JWT_SECRET || 'dev-insecure-meeting-secret-change-me',
+    // Token lifetime. Long enough to outlast a demo meeting; refreshed on
+    // host promotion so the role claim stays truthful.
+    expiresInSec: Number(process.env.JWT_TTL_SEC) || 12 * 60 * 60, // 12h
+  },
 };
+
+// Loud warning if we're running with the built-in dev secret.
+if (!process.env.JWT_SECRET) {
+  console.warn(
+    '[auth] JWT_SECRET not set — using an insecure dev default. Set JWT_SECRET in production.',
+  );
+}

@@ -70,6 +70,10 @@ npm install      # 已装可跳过
 npm run dev      # node --watch，改动自动重启
 ```
 
+> 🔐 信令鉴权用 HS256 JWT 签名。本地 demo 不设 `JWT_SECRET` 会用内置的不安全
+> 默认密钥并打印告警；**生产必须**设置：`JWT_SECRET=<强随机串> npm start`
+> （可选 `JWT_TTL_SEC` 调 token 有效期，默认 12 小时）。
+
 看到以下输出即正常：
 
 ```
@@ -103,12 +107,18 @@ npm run dev      # 默认 http://localhost:5173
 
 WebSocket 上的 JSON。两种消息形态：
 
-- **请求**：`{ id, action, data }` → 服务端回 `{ id, response:true, data|error }`
+- **请求**：`{ id, action, data, token }` → 服务端回 `{ id, response:true, data|error }`
 - **通知**：`{ action, data }`（服务端主动推送，无 id）
+
+> **鉴权**：`joinRoom` 是唯一免 token 的请求，成功后返回一枚 HS256 JWT
+> （claims：`sub`=peerId、`roomId`、`role`=host/guest、`iat`/`exp`）。客户端把它
+> 挂到之后每条请求的 `token` 字段，服务端校验签名 + 过期 + peer/room 一致，
+> 不通过则回 `unauthorized`。主持人易位时给新主持人补发 `role:host` 的新 token。
+> 这是为阶段 3「Redis 房间路由、信令水平扩展」铺路的无状态校验。
 
 | action | 方向 | 说明 |
 |--------|------|------|
-| `welcome` | S→C | 连接即发：peerId + Router 能力 + 现有成员 |
+| `joinRoom` | C→S | 创建/加入房间，返回 welcome（peerId + hostId + Router 能力 + 成员 + JWT `token`） |
 | `getRouterRtpCapabilities` | C→S | 获取 Router 能力（与 welcome 冗余，保留对称） |
 | `createWebRtcTransport` | C→S | 创建收/发 Transport，返回 ICE/DTLS 参数 |
 | `connectTransport` | C→S | DTLS 握手 |
@@ -119,7 +129,10 @@ WebSocket 上的 JSON。两种消息形态：
 | `setDisplayName` | C→S | 设置昵称 |
 | `closeProducer` | C→S | 关闭指定 producer（停止屏幕共享用） |
 | `chatMessage` | C→S | 发送聊天消息（服务端广播给其他人） |
+| `raiseHand` | C→S | 举手 / 放手，服务端广播 `handChanged` |
+| `muteAll` | C→S | 仅主持人：请求全体静音，广播 `mutedByHost` |
 | `peerJoined` / `peerLeft` / `peerUpdated` | S→C | 成员进出/更新 |
+| `hostChanged` | S→C | 主持人易位（给新主持人附带刷新后的 `token`） |
 | `newProducer` | S→C | 有新流可消费（含 mediaType：cam/mic/screen） |
 | `producerClosed` | S→C | 某路流结束（如停止屏幕共享），拆除对应瓦片 |
 | `activeSpeaker` | S→C | 当前最响的说话者 peerId（null 表示静默） |
@@ -134,9 +147,10 @@ WebSocket 上的 JSON。两种消息形态：
 
 换平台（Linux/macOS）时需换对应平台的二进制，或在能联网的环境让 npm 自动下载。
 
-## 已知边界（阶段 2 有意不做）
+## 已知边界
 
-- 只有一个硬编码房间 `demo`，无会议号 / 密码 / 鉴权
+- 多房间 + 会议号 + JWT 鉴权已支持；**会议密码**尚未实现（留待后续）
+- JWT 校验目前只在同一条 WS 连接内使用（尚无跨节点场景）；无 token 刷新/吊销
 - 无 TURN，仅 localhost 回环，跨公网连不通
 - 单 Worker、单 Router（多 Worker + PipeTransport 留到阶段 3）
 - Simulcast 已开启，但**未按窗口大小动态选层**——consumer 默认订阅最高层
@@ -147,7 +161,7 @@ WebSocket 上的 JSON。两种消息形态：
 ## 下一步（阶段 3）
 
 - 多 Worker 进程池 + PipeTransport 跨 Worker 互通
-- 多房间 + 会议号 / 密码 + JWT 鉴权
+- ✅ 多房间 + 会议号 + JWT 鉴权（**会议密码**待补）
 - Redis 房间路由，信令水平扩展
 - 按订阅者窗口大小动态 `setPreferredLayers` 选层
 - 数百人房间：只订阅「活跃发言者 + 主屏」少数几路视频

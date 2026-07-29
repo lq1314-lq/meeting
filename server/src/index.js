@@ -20,6 +20,7 @@ import { randomUUID } from 'node:crypto';
 import { WebSocketServer } from 'ws';
 
 import { config } from './config.js';
+import { signToken, verifyToken } from './auth.js';
 import { startMediasoup, createWebRtcTransport } from './mediasoup.js';
 import {
   Peer,
@@ -56,6 +57,20 @@ function broadcast(room, exceptId, action, data) {
     if (peer.id === exceptId) continue;
     notify(peer.ws, action, data);
   }
+}
+
+// Mint a signaling token for a peer in a room. `sub` + `roomId` are checked on
+// every later request; `role` tracks host vs guest (re-issued on promotion).
+function mintToken(peer, room) {
+  return signToken(
+    {
+      sub: peer.id,
+      roomId: room.id,
+      role: room.hostId === peer.id ? 'host' : 'guest',
+    },
+    config.auth.jwtSecret,
+    config.auth.expiresInSec,
+  );
 }
 
 // ---- request handlers ------------------------------------------------------
@@ -96,6 +111,8 @@ const handlers = {
       peerId: peer.id,
       meetingId: room.id,
       hostId: room.hostId,
+      // Signaling token: the client attaches it to every later request.
+      token: mintToken(peer, room),
       routerRtpCapabilities: room.router.rtpCapabilities,
       peers: [...room.peers.values()]
         .filter((p) => p.id !== peer.id)
@@ -305,6 +322,23 @@ function handleConnection(ws) {
       return;
     }
 
+    // JWT auth: joinRoom is the only unauthenticated action (it mints the
+    // token). Every later request must carry a token whose claims match this
+    // connection's peer + room. This is the stateless check that will let any
+    // signaling node trust a request once room routing moves to Redis.
+    if (action !== 'joinRoom') {
+      try {
+        const claims = verifyToken(msg.token, config.auth.jwtSecret);
+        if (claims.sub !== peer.id || claims.roomId !== peer.room.id) {
+          throw new Error('token does not match session');
+        }
+      } catch (err) {
+        console.warn(`[auth] ${action} rejected: ${err.message}`);
+        replyError(ws, id, 'unauthorized');
+        return;
+      }
+    }
+
     try {
       const result = await handler(peer, peer.room, data || {});
       reply(ws, id, result);
@@ -326,7 +360,16 @@ function handleConnection(ws) {
     const newHostId = wasHost ? room.reassignHostIfNeeded(peerId) : undefined;
     broadcast(room, peerId, 'peerLeft', { peerId });
     if (newHostId) {
-      broadcastAll(room, 'hostChanged', { hostId: newHostId });
+      // The promoted peer's role changed to host; hand it a fresh token so its
+      // claims stay truthful. Everyone else just needs to know who's host now.
+      const newHost = room.getPeer(newHostId);
+      const token = newHost ? mintToken(newHost, room) : undefined;
+      for (const p of room.peers.values()) {
+        notify(p.ws, 'hostChanged', {
+          hostId: newHostId,
+          token: p.id === newHostId ? token : undefined,
+        });
+      }
     }
     console.log(
       `[ws] peer ${peerId.slice(0, 8)} left room ${room.id} (${room.peers.size} left)`,
@@ -383,12 +426,6 @@ function serveStatic(req, res) {
 }
 
 // ---- boot ------------------------------------------------------------------
-
-// Send an action to every peer currently in a room.
-function broadcastAll(room, action, data) {
-  if (!room) return;
-  for (const peer of room.peers.values()) notify(peer.ws, action, data);
-}
 
 async function main() {
   await startMediasoup();

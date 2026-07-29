@@ -16,9 +16,17 @@ export class Signaling {
   private nextId = 1;
   private pending = new Map<number, Pending>();
   private onNotification: NotificationHandler;
+  // JWT handed back by joinRoom. Auto-attached to every later request so the
+  // server can verify the peer + room without holding session state.
+  private token?: string;
 
   constructor(onNotification: NotificationHandler) {
     this.onNotification = onNotification;
+  }
+
+  // Store the signaling token (from welcome, or refreshed on host promotion).
+  setToken(token: string): void {
+    this.token = token;
   }
 
   connect(url: string): Promise<void> {
@@ -67,7 +75,10 @@ export class Signaling {
     return new Promise((resolve, reject) => {
       const id = this.nextId++;
       this.pending.set(id, { resolve, reject });
-      this.ws!.send(JSON.stringify({ id, action, data }));
+      // Attach the token on every request except the initial joinRoom (which
+      // has no token yet — that's the request that mints it).
+      const token = action === 'joinRoom' ? undefined : this.token;
+      this.ws!.send(JSON.stringify({ id, action, data, token }));
       // Timeout guard so a lost reply doesn't hang the caller forever.
       setTimeout(() => {
         if (this.pending.has(id)) {

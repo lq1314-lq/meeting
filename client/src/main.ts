@@ -519,6 +519,8 @@ async function enterMeeting(opts: EnterOpts): Promise<void> {
     });
     myPeerId = welcome.peerId;
     hostId = welcome.hostId || '';
+    // Stash the signaling token; every later request carries it automatically.
+    if (welcome.token) signaling.setToken(welcome.token);
     for (const p of welcome.peers || []) {
       peerLabels.set(p.peerId, p.displayName);
       if (p.handRaised) raisedHands.add(p.peerId);
@@ -741,6 +743,8 @@ function handleNotification(action: string, data: any): void {
   switch (action) {
     case 'hostChanged':
       hostId = data.hostId || '';
+      // If we were promoted, the server sends a refreshed token with role:host.
+      if (data.token) signaling.setToken(data.token);
       updateHostUI();
       if (hostId === myPeerId) showToast('你已成为主持人');
       renderMemberList();
