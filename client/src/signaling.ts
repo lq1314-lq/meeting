@@ -20,6 +20,19 @@ export class Signaling {
   // server can verify the peer + room without holding session state.
   private token?: string;
 
+  // --- reconnection state ---
+  // The url we connected to, kept so a dropped socket can dial back.
+  private url?: string;
+  // While true, an unexpected close triggers backoff reconnection instead of a
+  // one-shot _disconnected. close() clears it for an intentional teardown.
+  private shouldReconnect = false;
+  private reconnecting = false;
+  private reconnectAttempt = 0;
+  private reconnectTimer?: ReturnType<typeof setTimeout>;
+  // Backoff schedule (ms). After the last entry we keep retrying at the max.
+  private static readonly BACKOFF = [500, 1000, 2000, 4000, 8000, 15000];
+  private static readonly MAX_ATTEMPTS = 12;
+
   constructor(onNotification: NotificationHandler) {
     this.onNotification = onNotification;
   }
@@ -30,13 +43,71 @@ export class Signaling {
   }
 
   connect(url: string): Promise<void> {
+    this.url = url;
     return new Promise((resolve, reject) => {
-      this.ws = new WebSocket(url);
-      this.ws.onopen = () => resolve();
-      this.ws.onerror = () => reject(new Error('websocket connection failed'));
-      this.ws.onmessage = (ev) => this.handleMessage(ev.data);
-      this.ws.onclose = () => this.onNotification('_disconnected', {});
+      this.openSocket(
+        () => {
+          // A clean first open enables auto-reconnect for later drops.
+          this.shouldReconnect = true;
+          resolve();
+        },
+        () => reject(new Error('websocket connection failed')),
+      );
     });
+  }
+
+  // Open a socket and wire its handlers. onOpen/onError are only used for the
+  // very first connect(); reconnect attempts drive their own resolution.
+  private openSocket(onOpen?: () => void, onError?: () => void): void {
+    const ws = new WebSocket(this.url!);
+    this.ws = ws;
+    ws.onopen = () => onOpen?.();
+    ws.onerror = () => onError?.();
+    ws.onmessage = (ev) => this.handleMessage(ev.data);
+    ws.onclose = () => {
+      // Reject in-flight requests: their replies will never arrive on this
+      // socket. The app rebuilds session state after reconnecting.
+      for (const [, p] of this.pending) p.reject(new Error('connection lost'));
+      this.pending.clear();
+      if (this.shouldReconnect && !this.reconnecting) {
+        this.scheduleReconnect();
+      } else if (!this.shouldReconnect) {
+        this.onNotification('_disconnected', {});
+      }
+    };
+  }
+
+  // Schedule the next reconnect attempt with capped exponential backoff.
+  private scheduleReconnect(): void {
+    this.reconnecting = true;
+    if (this.reconnectAttempt >= Signaling.MAX_ATTEMPTS) {
+      // Give up: the app treats this as a terminal disconnect.
+      this.reconnecting = false;
+      this.reconnectAttempt = 0;
+      this.onNotification('_disconnected', {});
+      return;
+    }
+    const idx = Math.min(this.reconnectAttempt, Signaling.BACKOFF.length - 1);
+    const delay = Signaling.BACKOFF[idx];
+    this.reconnectAttempt++;
+    this.onNotification('_reconnecting', { attempt: this.reconnectAttempt, delay });
+    this.reconnectTimer = setTimeout(() => this.tryReconnect(), delay);
+  }
+
+  // Attempt one reconnect. On success, tell the app to rebuild its session
+  // (the old peer/producers/consumers are gone server-side). On failure, back
+  // off and try again.
+  private tryReconnect(): void {
+    this.openSocket(
+      () => {
+        this.reconnecting = false;
+        this.reconnectAttempt = 0;
+        this.onNotification('_reconnected', {});
+      },
+      () => {
+        // onclose will fire right after onerror and schedule the next attempt.
+      },
+    );
   }
 
   private handleMessage(raw: string): void {
@@ -55,8 +126,17 @@ export class Signaling {
   }
 
   // Close the socket and reject any in-flight requests. Used to tear down a
-  // half-open connection after a failed join so the next attempt starts clean.
+  // half-open connection after a failed join, or an intentional leave, so no
+  // reconnection is attempted afterwards.
   close(): void {
+    // Disable reconnection and cancel any pending retry.
+    this.shouldReconnect = false;
+    this.reconnecting = false;
+    this.reconnectAttempt = 0;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
     if (this.ws) {
       // Drop the onclose handler so we don't fire a spurious _disconnected.
       this.ws.onclose = null;

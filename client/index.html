@@ -421,6 +421,7 @@
         display: flex; align-items: center; gap: 10px;
         padding: 9px 16px;
         font-size: 14px;
+        flex-wrap: wrap;
       }
       .member-row .m-circle {
         width: 34px; height: 34px; border-radius: 50%;
@@ -432,6 +433,21 @@
       .member-row .m-tag { font-size: 11px; color: var(--text-sub); }
       .member-row .m-hand { color: #ffb300; }
       .member-row .m-hand svg { width: 16px; height: 16px; display: block; }
+      /* host-only per-participant action buttons */
+      .member-row .m-actions {
+        flex-basis: 100%;
+        display: flex; gap: 6px;
+        padding-left: 44px; /* align under the name, past the avatar */
+      }
+      .member-row .m-action {
+        font-size: 12px; padding: 3px 10px;
+        border-radius: 6px; cursor: pointer;
+        background: var(--surface-2, #2a2d34); color: var(--text, #e8eaed);
+        border: 1px solid var(--border, #3a3d44);
+      }
+      .member-row .m-action:hover { background: var(--surface-3, #363a42); }
+      .member-row .m-action.danger { color: #ff6b6b; border-color: #5a3030; }
+      .member-row .m-action.danger:hover { background: #3a2626; }
 
       /* ---- modal (settings) ---- */
       .modal-mask {
@@ -785,6 +801,10 @@
             <label for="joinName">你的昵称</label>
             <input id="joinName" class="modal-input" placeholder="你的昵称" />
           </div>
+          <div class="field">
+            <label for="joinPassword">会议密码<span style="opacity:.6">（无密码可留空）</span></label>
+            <input id="joinPassword" class="modal-input" type="password" placeholder="有密码时输入" autocomplete="off" />
+          </div>
           <button class="modal-primary" id="joinConfirm">加入会议</button>
         </div>
       </div>
@@ -803,6 +823,10 @@
           <div class="field">
             <label for="createName">你的昵称</label>
             <input id="createName" class="modal-input" placeholder="你的昵称" />
+          </div>
+          <div class="field">
+            <label for="createPassword">会议密码<span style="opacity:.6">（选填，设置后他人需输入）</span></label>
+            <input id="createPassword" class="modal-input" type="password" placeholder="留空则不加密" autocomplete="off" />
           </div>
           <button class="modal-primary" id="createConfirm">进入会议</button>
         </div>

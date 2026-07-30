@@ -19,6 +19,16 @@ export const config = {
   // Signaling WebSocket + static client server port.
   listenPort: Number(process.env.PORT) || 3000,
 
+  // HTTPS/WSS. Set both TLS_CERT and TLS_KEY (paths to a cert + private key) to
+  // serve over https:// and wss://. Leave unset for plain http:// (fine for
+  // localhost, but getUserMedia is blocked over http:// on non-localhost hosts,
+  // so LAN/multi-device testing needs TLS). See .env.example for how to make a
+  // self-signed pair.
+  tls: {
+    certPath: process.env.TLS_CERT || '',
+    keyPath: process.env.TLS_KEY || '',
+  },
+
   worker: {
     // Log only warnings/errors to keep the console readable during the demo.
     logLevel: 'warn',

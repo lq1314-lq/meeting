@@ -93,15 +93,40 @@ npm run dev      # 默认 http://localhost:5173
 打开 Vite 打印的地址。Vite 已配置把 `/ws` 代理到服务端 :3000，客户端用同源 `ws://`
 即可，无需处理跨域。
 
+### 局域网 / 多设备测试（HTTPS + WSS）
+
+浏览器只在 **localhost** 或 **HTTPS** 下开放 `getUserMedia`。用局域网 IP（如
+`http://192.168.x.x`）访问时摄像头/麦克风会被拒，需启用 TLS。
+
+1. 复制环境变量模板并生成自签证书（`.env.example` 内含 mkcert / openssl 两种方式）：
+   ```bash
+   cp .env.example .env
+   # 用 openssl 为例：
+   mkdir -p certs
+   openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+     -keyout certs/key.pem -out certs/cert.pem \
+     -subj "/CN=localhost" \
+     -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+   ```
+2. 在 `.env` 里填 `TLS_CERT=certs/cert.pem`、`TLS_KEY=certs/key.pem`。
+3. 服务端和客户端读同一组变量启动（TLS_CERT/TLS_KEY 存在即自动切到 https/wss）：
+   ```bash
+   # 服务端
+   cd server && export TLS_CERT=../certs/cert.pem TLS_KEY=../certs/key.pem && npm start
+   # 客户端 dev
+   cd client && export TLS_CERT=../certs/cert.pem TLS_KEY=../certs/key.pem && npm run dev
+   ```
+   自签证书浏览器会提示"不安全"，点继续即可；用 mkcert 则无警告。客户端会根据页面
+   协议自动选择 `wss://`，无需改代码。
+
 ### 3. 测试多人通话
 
 - 在浏览器打开 **两个及以上标签页**
 - 每个标签页点「加入会议」，允许摄像头/麦克风权限
 - 应能互相看到画面、听到声音；「关闭摄像头 / 麦克风」实时生效
 
-> ⚠️ 浏览器要求：`getUserMedia` 只在 **localhost** 或 **HTTPS** 下可用。局域网多设备
-> 测试时非 localhost 地址（如 `http://192.168.x.x`）在部分浏览器会拒绝摄像头权限，
-> 需配 HTTPS。阶段 1 建议先在同机多标签页验证。
+> ⚠️ 同机多标签页可直接用 localhost 验证。跨设备/局域网测试见上面的
+> 「局域网 / 多设备测试（HTTPS + WSS）」小节。
 
 ## 信令协议（阶段 1）
 

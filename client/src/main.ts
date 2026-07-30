@@ -37,11 +37,13 @@ const joinModal = document.getElementById('joinModal') as HTMLDivElement;
 const joinModalClose = document.getElementById('joinModalClose') as HTMLButtonElement;
 const joinRoomId = document.getElementById('joinRoomId') as HTMLInputElement;
 const joinName = document.getElementById('joinName') as HTMLInputElement;
+const joinPassword = document.getElementById('joinPassword') as HTMLInputElement;
 const joinConfirm = document.getElementById('joinConfirm') as HTMLButtonElement;
 const createModal = document.getElementById('createModal') as HTMLDivElement;
 const createModalClose = document.getElementById('createModalClose') as HTMLButtonElement;
 const createTitle = document.getElementById('createTitle') as HTMLSpanElement;
 const createName = document.getElementById('createName') as HTMLInputElement;
+const createPassword = document.getElementById('createPassword') as HTMLInputElement;
 const createConfirm = document.getElementById('createConfirm') as HTMLButtonElement;
 const meetingIdEl = document.getElementById('meetingId') as HTMLSpanElement;
 const camBtn = document.getElementById('camBtn') as HTMLButtonElement;
@@ -141,6 +143,13 @@ let screenStream: MediaStream | undefined;
 const producerInfo = new Map<string, { peerId: string; mediaType: string }>();
 const peerLabels = new Map<string, string>();
 
+// Device ids chosen in settings. Empty means "system default". Reused when
+// (re)capturing so a picked camera/mic survives reconnects, and applied to
+// remote <video> sinks for speaker selection.
+let selectedCamId = '';
+let selectedMicId = '';
+let selectedSpkId = '';
+
 const signaling = new Signaling(handleNotification);
 
 function setStatus(text: string): void {
@@ -168,6 +177,7 @@ cardSchedule.onclick = () => showToast('预定会议：本演示版暂未开放'
 function openJoinModal(prefillId = ''): void {
   joinRoomId.value = prefillId;
   joinName.value = myName;
+  joinPassword.value = '';
   joinModal.classList.remove('hidden');
   (prefillId ? joinName : joinRoomId).focus();
 }
@@ -182,6 +192,9 @@ joinRoomId.onkeydown = (e) => {
 joinName.onkeydown = (e) => {
   if (e.key === 'Enter') submitJoin();
 };
+joinPassword.onkeydown = (e) => {
+  if (e.key === 'Enter') submitJoin();
+};
 function submitJoin(): void {
   const roomId = joinRoomId.value.trim();
   if (!roomId) {
@@ -190,8 +203,9 @@ function submitJoin(): void {
     return;
   }
   myName = joinName.value.trim() || myName;
+  const password = joinPassword.value;
   joinModal.classList.add('hidden');
-  enterMeeting({ roomId, create: false });
+  enterMeeting({ roomId, create: false, password });
 }
 
 // Create-meeting modal is shared by 快速会议 and 共享屏幕; `autoShare` decides
@@ -201,6 +215,7 @@ function openCreateModal(title: string, autoShare: boolean): void {
   createAutoShare = autoShare;
   createTitle.textContent = title;
   createName.value = myName;
+  createPassword.value = '';
   createModal.classList.remove('hidden');
   createName.focus();
 }
@@ -212,11 +227,15 @@ createConfirm.onclick = () => submitCreate();
 createName.onkeydown = (e) => {
   if (e.key === 'Enter') submitCreate();
 };
+createPassword.onkeydown = (e) => {
+  if (e.key === 'Enter') submitCreate();
+};
 function submitCreate(): void {
   myName = createName.value.trim() || myName;
   const autoShare = createAutoShare;
+  const password = createPassword.value;
   createModal.classList.add('hidden');
-  enterMeeting({ create: true, autoShare });
+  enterMeeting({ create: true, autoShare, password });
 }
 
 // Click the meeting id in the top bar to copy it.
@@ -242,6 +261,9 @@ function toggleChat(force?: boolean): void {
 
 leaveBtn.onclick = () => {
   if (!confirm('确定要离开会议吗？')) return;
+  // Disable auto-reconnect before tearing down so the closing socket doesn't
+  // trigger a reconnect attempt during navigation.
+  signaling.close();
   // Full reload is the simplest clean teardown of all media + transports.
   // Land back on the home screen (drop any ?room deep-link param).
   location.href = location.origin + location.pathname;
@@ -315,6 +337,14 @@ async function applyHostMute(byName: string): Promise<void> {
   showToast(`${byName || '主持人'} 已将全体静音`);
 }
 
+// The host removed us from the meeting. Disable reconnect, tell the user, and
+// return to the home screen.
+function handleKicked(byName: string): void {
+  signaling.close(); // prevent auto-reconnect back into the room
+  alert(`你已被${byName || '主持人'}移出会议`);
+  location.href = location.origin + location.pathname;
+}
+
 // --- settings modal ---
 settingsBtn.onclick = () => openSettings();
 settingsClose.onclick = () => settingsModal.classList.add('hidden');
@@ -325,9 +355,9 @@ async function openSettings(): Promise<void> {
   settingsModal.classList.remove('hidden');
   try {
     const devices = await navigator.mediaDevices.enumerateDevices();
-    fillDeviceSelect(camSelect, devices, 'videoinput', '摄像头');
-    fillDeviceSelect(micSelect, devices, 'audioinput', '麦克风');
-    fillDeviceSelect(spkSelect, devices, 'audiooutput', '扬声器');
+    fillDeviceSelect(camSelect, devices, 'videoinput', '摄像头', selectedCamId);
+    fillDeviceSelect(micSelect, devices, 'audioinput', '麦克风', selectedMicId);
+    fillDeviceSelect(spkSelect, devices, 'audiooutput', '扬声器', selectedSpkId);
   } catch {
     /* enumeration may fail without permissions */
   }
@@ -337,18 +367,112 @@ function fillDeviceSelect(
   devices: MediaDeviceInfo[],
   kind: MediaDeviceKind,
   fallback: string,
+  current = '',
 ): void {
   const items = devices.filter((d) => d.kind === kind);
   sel.innerHTML = '';
   if (items.length === 0) {
     sel.innerHTML = `<option>无可用${fallback}</option>`;
+    sel.disabled = true;
     return;
   }
+  sel.disabled = false;
   for (const d of items) {
     const opt = document.createElement('option');
     opt.value = d.deviceId;
     opt.textContent = d.label || `${fallback} ${sel.length + 1}`;
     sel.appendChild(opt);
+  }
+  // Reflect the active device so the dropdown shows what's really in use.
+  if (current) sel.value = current;
+}
+
+// --- device switching: apply the chosen input/output live ---
+// Swap the camera: capture from the picked device, replace the track the
+// camera producer is sending, and refresh our local preview. Falls back
+// gracefully if the device can't be opened.
+camSelect.onchange = async () => {
+  const deviceId = camSelect.value;
+  if (!deviceId) return;
+  selectedCamId = deviceId;
+  if (!camProducer) {
+    showToast('当前没有摄像头轨道可切换');
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { deviceId: { exact: deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } },
+    });
+    const track = stream.getVideoTracks()[0];
+    await camProducer.replaceTrack({ track });
+    // Swap the track in our local preview stream too.
+    const old = localStream.getVideoTracks()[0];
+    if (old) {
+      localStream.removeTrack(old);
+      old.stop();
+    }
+    localStream.addTrack(track);
+    refreshTile('local-cam');
+    showToast('已切换摄像头');
+  } catch (err) {
+    console.error('switch camera failed', err);
+    showToast('切换摄像头失败');
+  }
+};
+
+// Swap the microphone: same pattern as the camera.
+micSelect.onchange = async () => {
+  const deviceId = micSelect.value;
+  if (!deviceId) return;
+  selectedMicId = deviceId;
+  if (!micProducer) {
+    showToast('当前没有麦克风轨道可切换');
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { deviceId: { exact: deviceId } },
+    });
+    const track = stream.getAudioTracks()[0];
+    await micProducer.replaceTrack({ track });
+    const old = localStream.getAudioTracks()[0];
+    if (old) {
+      localStream.removeTrack(old);
+      old.stop();
+    }
+    localStream.addTrack(track);
+    showToast('已切换麦克风');
+  } catch (err) {
+    console.error('switch microphone failed', err);
+    showToast('切换麦克风失败');
+  }
+};
+
+// Route audio output to the chosen speaker. setSinkId is Chrome/Edge-only and
+// applies per <video> element, so we set it on every tile's video.
+spkSelect.onchange = async () => {
+  const deviceId = spkSelect.value;
+  if (!deviceId) return;
+  selectedSpkId = deviceId;
+  await applySpeaker(deviceId);
+};
+
+async function applySpeaker(deviceId: string): Promise<void> {
+  const videos = grid.querySelectorAll('video');
+  // setSinkId isn't in the DOM lib types; feature-detect before calling.
+  const supported = videos.length > 0 && 'setSinkId' in (videos[0] as HTMLMediaElement);
+  if (!supported) {
+    showToast('当前浏览器不支持切换扬声器');
+    return;
+  }
+  try {
+    for (const v of videos) {
+      await (v as HTMLMediaElement & { setSinkId(id: string): Promise<void> }).setSinkId(deviceId);
+    }
+    showToast('已切换扬声器');
+  } catch (err) {
+    console.error('switch speaker failed', err);
+    showToast('切换扬声器失败');
   }
 }
 
@@ -404,12 +528,21 @@ function renderMemberList(): void {
   memberList.innerHTML = '';
   // Self first, then the other peers. The host gets a 主持人 tag.
   const meIsHost = hostId === myPeerId;
-  memberList.appendChild(memberRow(myLabel(), meIsHost ? '主持人' : '', myHandRaised));
+  memberList.appendChild(memberRow('', myLabel(), meIsHost ? '主持人' : '', myHandRaised, false));
   for (const [peerId, name] of peerLabels) {
-    memberList.appendChild(memberRow(name, hostId === peerId ? '主持人' : '', raisedHands.has(peerId)));
+    // Host sees action buttons on every other row; guests see none.
+    memberList.appendChild(
+      memberRow(peerId, name, hostId === peerId ? '主持人' : '', raisedHands.has(peerId), meIsHost),
+    );
   }
 }
-function memberRow(name: string, tag: string, hand: boolean): HTMLDivElement {
+function memberRow(
+  peerId: string,
+  name: string,
+  tag: string,
+  hand: boolean,
+  showActions: boolean,
+): HTMLDivElement {
   const row = document.createElement('div');
   row.className = 'member-row';
   const circle = document.createElement('div');
@@ -433,7 +566,50 @@ function memberRow(name: string, tag: string, hand: boolean): HTMLDivElement {
       '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M18 11V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2M14 10V4a2 2 0 0 0-2-2 2 2 0 0 0-2 2v2M10 10.5V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2v8" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>';
     row.appendChild(handEl);
   }
+  // Host-only per-participant controls: mute / transfer host / remove.
+  if (showActions && peerId) {
+    const actions = document.createElement('div');
+    actions.className = 'm-actions';
+    actions.appendChild(memberAction('静音', '请该成员静音', () => hostMutePeer(peerId, name)));
+    actions.appendChild(memberAction('设为主持人', '移交主持人', () => hostTransfer(peerId, name)));
+    actions.appendChild(memberAction('移除', '将该成员移出会议', () => hostKick(peerId, name), true));
+    row.appendChild(actions);
+  }
   return row;
+}
+function memberAction(
+  label: string,
+  title: string,
+  onClick: () => void,
+  danger = false,
+): HTMLButtonElement {
+  const btn = document.createElement('button');
+  btn.className = 'm-action' + (danger ? ' danger' : '');
+  btn.textContent = label;
+  btn.title = title;
+  btn.onclick = onClick;
+  return btn;
+}
+
+// --- host actions on a single participant ---
+function hostMutePeer(peerId: string, name: string): void {
+  signaling.request('mutePeer', { peerId }).catch((e) => showToast('静音失败: ' + e.message));
+  showToast(`已请求 ${name} 静音`);
+}
+function hostTransfer(peerId: string, name: string): void {
+  if (!confirm(`确定把主持人移交给 ${name} 吗？`)) return;
+  signaling
+    .request('transferHost', { peerId })
+    .then(() => {
+      // Server broadcasts hostChanged to everyone (incl. us) to update state.
+      showToast(`已将主持人移交给 ${name}`);
+    })
+    .catch((e) => showToast('移交失败: ' + e.message));
+}
+function hostKick(peerId: string, name: string): void {
+  if (!confirm(`确定将 ${name} 移出会议吗？`)) return;
+  signaling.request('kickPeer', { peerId }).catch((e) => showToast('移除失败: ' + e.message));
+  showToast(`已将 ${name} 移出会议`);
 }
 
 // --- record (local MediaRecorder of our own stream) ---
@@ -500,11 +676,17 @@ interface EnterOpts {
   roomId?: string;
   create: boolean;
   autoShare?: boolean;
+  password?: string;
 }
 let entering = false;
+// Remember how we joined so a reconnect can re-enter the same room. Screen
+// share is not auto-restored on reconnect (the browser needs a fresh gesture),
+// so we drop autoShare from the saved copy.
+let lastEnterOpts: EnterOpts | undefined;
 async function enterMeeting(opts: EnterOpts): Promise<void> {
   if (entering) return;
   entering = true;
+  lastEnterOpts = { roomId: opts.roomId, create: opts.create, password: opts.password };
   setStatus('连接中…');
 
   try {
@@ -516,6 +698,7 @@ async function enterMeeting(opts: EnterOpts): Promise<void> {
       roomId: opts.roomId,
       create: opts.create,
       displayName: myName,
+      password: opts.password,
     });
     myPeerId = welcome.peerId;
     hostId = welcome.hostId || '';
@@ -525,7 +708,10 @@ async function enterMeeting(opts: EnterOpts): Promise<void> {
       peerLabels.set(p.peerId, p.displayName);
       if (p.handRaised) raisedHands.add(p.peerId);
     }
-    showMeetingId(welcome.meetingId);
+    showMeetingId(welcome.meetingId, !!welcome.hasPassword);
+    if (opts.create && welcome.hasPassword) {
+      showToast('会议已设置密码，请把密码同步给参会者');
+    }
 
     // 2. Load a mediasoup Device with the router's RTP capabilities.
     device = new Device();
@@ -605,9 +791,10 @@ async function enterMeeting(opts: EnterOpts): Promise<void> {
 }
 
 // Show the meeting id chip in the top bar and stash it for copy/invite.
-function showMeetingId(id: string): void {
+function showMeetingId(id: string, locked = false): void {
   if (!id) return;
-  meetingIdEl.textContent = `会议号 ${id}`;
+  // Lock glyph hints the meeting is password-protected.
+  meetingIdEl.textContent = locked ? `🔒 会议号 ${id}` : `会议号 ${id}`;
   meetingIdEl.dataset.id = id;
   meetingIdEl.classList.remove('hidden');
 }
@@ -618,6 +805,108 @@ function resetMeetingState(): void {
   hostId = '';
   peerLabels.clear();
   raisedHands.clear();
+}
+
+// Tear down all media objects and video tiles without leaving the meeting UI.
+// Used before rebuilding the session on reconnect: the server has already
+// discarded our old peer (producers, consumers, transports), so we drop the
+// client-side mirrors and start fresh.
+function teardownMedia(): void {
+  try { camProducer?.close(); } catch { /* noop */ }
+  try { micProducer?.close(); } catch { /* noop */ }
+  try { screenProducer?.close(); } catch { /* noop */ }
+  camProducer = micProducer = screenProducer = undefined;
+  try { sendTransport?.close(); } catch { /* noop */ }
+  try { recvTransport?.close(); } catch { /* noop */ }
+  // Stop local capture so the camera light goes off between attempts.
+  try { localStream?.getTracks().forEach((t) => t.stop()); } catch { /* noop */ }
+  try { screenStream?.getTracks().forEach((t) => t.stop()); } catch { /* noop */ }
+  screenStream = undefined;
+  // Drop every video tile and its backing stream.
+  for (const id of [...tileStreams.keys()]) removeTile(id);
+  grid.querySelectorAll('.tile').forEach((el) => el.remove());
+  producerInfo.clear();
+  peerLabels.clear();
+  raisedHands.clear();
+}
+
+// Rebuild the whole session over a freshly reconnected socket: rejoin the same
+// room, reload the device, recapture media, recreate transports, and re-consume
+// everyone. On failure we surface a terminal disconnect.
+let rebuilding = false;
+async function reconnectSession(): Promise<void> {
+  if (rebuilding || !lastEnterOpts) return;
+  rebuilding = true;
+  setStatus('正在恢复会议…');
+  try {
+    teardownMedia();
+
+    // Rejoin: after a drop we always join (never create) the existing room.
+    const welcome = await signaling.request('joinRoom', {
+      roomId: lastEnterOpts.roomId || meetingIdEl.dataset.id,
+      create: false,
+      displayName: myName,
+      password: lastEnterOpts.password,
+    });
+    myPeerId = welcome.peerId;
+    hostId = welcome.hostId || '';
+    if (welcome.token) signaling.setToken(welcome.token);
+    for (const p of welcome.peers || []) {
+      peerLabels.set(p.peerId, p.displayName);
+      if (p.handRaised) raisedHands.add(p.peerId);
+    }
+
+    // Reload the mediasoup Device (a closed one can't be reused).
+    device = new Device();
+    await device.load({ routerRtpCapabilities: welcome.routerRtpCapabilities });
+
+    // Recapture local media and re-show our own tile.
+    localStream = await captureLocalMedia();
+    if (localStream.getTracks().length > 0) {
+      addTile('local-cam', myLabel(), localStream, true, 'cam');
+    }
+
+    await createSendTransport();
+    await createRecvTransport();
+
+    const existing = await signaling.request('getProducers');
+    for (const p of existing) {
+      producerInfo.set(p.producerId, { peerId: p.peerId, mediaType: p.mediaType });
+      await consume(p.producerId);
+    }
+
+    const videoTrack = localStream.getVideoTracks()[0];
+    const audioTrack = localStream.getAudioTracks()[0];
+    if (videoTrack) {
+      camProducer = await sendTransport.produce({
+        track: videoTrack,
+        encodings: CAM_ENCODINGS,
+        codecOptions: { videoGoogleStartBitrate: 1000 },
+        appData: { mediaType: 'cam' },
+      });
+    }
+    if (audioTrack) {
+      micProducer = await sendTransport.produce({
+        track: audioTrack,
+        appData: { mediaType: 'mic' },
+      });
+    }
+    camBtn.disabled = !camProducer;
+    micBtn.disabled = !micProducer;
+    updateCamButton();
+    updateMicButton();
+    updateHostUI();
+    setMemberCount(1 + peerLabels.size);
+    setStatus('已连接');
+    showToast('已重新连接');
+  } catch (err) {
+    console.error('reconnect failed', err);
+    setStatus('重连失败');
+    showToast('重连失败：' + (err as Error).message);
+    signaling.close();
+  } finally {
+    rebuilding = false;
+  }
 }
 
 // Capture local media, tolerant of missing/blocked devices. Returns a stream
@@ -635,15 +924,23 @@ async function captureLocalMedia(): Promise<MediaStream> {
     // If enumeration fails, fall through and just try getUserMedia.
   }
 
-  const videoConstraint = hasCam
-    ? { width: { ideal: 1280 }, height: { ideal: 720 } }
+  // Honor a device previously picked in settings (survives reconnects).
+  const videoConstraint: MediaTrackConstraints | false = hasCam
+    ? {
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+        ...(selectedCamId ? { deviceId: { ideal: selectedCamId } } : {}),
+      }
+    : false;
+  const audioConstraint: MediaTrackConstraints | boolean = hasMic
+    ? (selectedMicId ? { deviceId: { ideal: selectedMicId } } : true)
     : false;
 
   // Try the best combo first, then progressively degrade.
   const attempts: MediaStreamConstraints[] = [];
-  if (videoConstraint && hasMic) attempts.push({ video: videoConstraint, audio: true });
+  if (videoConstraint && hasMic) attempts.push({ video: videoConstraint, audio: audioConstraint });
   if (videoConstraint) attempts.push({ video: videoConstraint, audio: false });
-  if (hasMic) attempts.push({ video: false, audio: true });
+  if (hasMic) attempts.push({ video: false, audio: audioConstraint });
 
   for (const constraints of attempts) {
     try {
@@ -735,6 +1032,8 @@ async function consume(producerId: string): Promise<void> {
   stream.addTrack(consumer.track);
   refreshTile(tileId);
   applySpotlight();
+  // Route this new tile's audio to the chosen speaker, if one was picked.
+  if (selectedSpkId) applySpeaker(selectedSpkId).catch(() => {});
 
   await signaling.request('resumeConsumer', { consumerId: data.id });
 }
@@ -752,11 +1051,24 @@ function handleNotification(action: string, data: any): void {
     case 'mutedByHost':
       applyHostMute(data.byName);
       break;
+    case 'forceMute':
+      // Host muted just us. Same soft-mute behavior as mutedByHost.
+      applyHostMute(data.byName);
+      break;
+    case 'roleChanged':
+      // Our role changed (e.g. demoted from host after transferring). Refresh
+      // the token so later requests carry truthful claims.
+      if (data.token) signaling.setToken(data.token);
+      break;
+    case 'kicked':
+      handleKicked(data.byName);
+      break;
     case 'peerJoined':
       peerLabels.set(data.peerId, data.displayName);
       setMemberCount(1 + peerLabels.size);
       setStatus(`已连接 — ${data.displayName} 加入`);
       addSystemMessage(`${data.displayName} 加入了会议`);
+      renderMemberList();
       break;
     case 'peerUpdated':
       peerLabels.set(data.peerId, data.displayName);
@@ -780,6 +1092,7 @@ function handleNotification(action: string, data: any): void {
       peerLabels.delete(data.peerId);
       raisedHands.delete(data.peerId);
       setMemberCount(1 + peerLabels.size);
+      renderMemberList();
       break;
     case 'activeSpeaker':
       highlightSpeaker(data.peerId);
@@ -796,8 +1109,20 @@ function handleNotification(action: string, data: any): void {
       break;
     case 'consumerClosed':
       break; // covered by producerClosed / peerLeft
+    case '_reconnecting':
+      // Socket dropped; the signaling layer is retrying with backoff.
+      setStatus(`连接中断，正在重连…（第 ${data.attempt} 次）`);
+      break;
+    case '_reconnected':
+      // Socket is back. Rebuild the whole session (rejoin + remedia).
+      reconnectSession();
+      break;
     case '_disconnected':
-      setStatus('连接已断开');
+      // Either an intentional leave, or reconnection gave up after max retries.
+      if (!rebuilding) {
+        setStatus('连接已断开');
+        showToast('连接已断开，请重新加入会议');
+      }
       break;
   }
 }

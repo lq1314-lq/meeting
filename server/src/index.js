@@ -13,6 +13,7 @@
 //   6. consume            -> peer subscribes to another peer's producer
 //   7. resumeConsumer     -> consumers start paused, then resume
 import http from 'node:http';
+import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -73,6 +74,20 @@ function mintToken(peer, room) {
   );
 }
 
+// Tell everyone in the room who the host is now. The (new) host also needs a
+// refreshed token so its `role:host` claim stays truthful; others just learn
+// the new hostId. Shared by host-leave reassignment and explicit transfer.
+function announceHostChange(room, newHostId) {
+  const newHost = room.getPeer(newHostId);
+  const token = newHost ? mintToken(newHost, room) : undefined;
+  for (const p of room.peers.values()) {
+    notify(p.ws, 'hostChanged', {
+      hostId: newHostId,
+      token: p.id === newHostId ? token : undefined,
+    });
+  }
+}
+
 // ---- request handlers ------------------------------------------------------
 
 const handlers = {
@@ -80,17 +95,22 @@ const handlers = {
   // returns the welcome payload (peerId, host, meeting id, RTP caps, roster).
   //   create:true  -> mint a new meeting id + room and become host
   //   create:false -> join an existing room, or error if it doesn't exist
-  async joinRoom(peer, _room, { roomId, create, displayName }) {
+  async joinRoom(peer, _room, { roomId, create, displayName, password }) {
     if (peer.room) throw new Error('already in a meeting');
 
     let room;
     if (create) {
       const id = String(roomId || '').trim() || generateMeetingId();
       room = await createRoom(id);
+      // The creator may protect the meeting with a password. Stored as a
+      // salted hash inside the room; joiners must present the plaintext.
+      if (password) room.setPassword(password);
     } else {
       const id = String(roomId || '').trim();
       if (!id || !hasRoom(id)) throw new Error('会议不存在');
       room = getRoom(id);
+      // Password-gated rooms reject joiners with a wrong/missing password.
+      if (!room.verifyPassword(password)) throw new Error('会议密码错误');
     }
 
     peer.displayName = String(displayName || '').slice(0, 32) || peer.displayName;
@@ -111,6 +131,7 @@ const handlers = {
       peerId: peer.id,
       meetingId: room.id,
       hostId: room.hostId,
+      hasPassword: room.hasPassword,
       // Signaling token: the client attaches it to every later request.
       token: mintToken(peer, room),
       routerRtpCapabilities: room.router.rtpCapabilities,
@@ -286,6 +307,52 @@ const handlers = {
     });
     return { muted: true };
   },
+
+  // Host-only: ask one peer to mute their mic (soft mute, same semantics as
+  // muteAll — the target can unmute again afterwards).
+  mutePeer(peer, room, { peerId }) {
+    if (room.hostId !== peer.id) throw new Error('only the host can mute others');
+    const target = room.getPeer(peerId);
+    if (!target) throw new Error('参会者不存在');
+    if (target.id === peer.id) throw new Error('不能对自己使用该操作');
+    notify(target.ws, 'forceMute', { byName: peer.displayName });
+    return { muted: true };
+  },
+
+  // Host-only: remove a peer from the meeting. We tell the target it was kicked
+  // so it can show a message, then close its socket; the socket's 'close'
+  // handler runs the normal teardown (peerLeft broadcast, resource cleanup).
+  kickPeer(peer, room, { peerId }) {
+    if (room.hostId !== peer.id) throw new Error('only the host can remove others');
+    const target = room.getPeer(peerId);
+    if (!target) throw new Error('参会者不存在');
+    if (target.id === peer.id) throw new Error('不能移除自己');
+    notify(target.ws, 'kicked', { byName: peer.displayName });
+    // Give the notification a moment to flush before cutting the connection.
+    setTimeout(() => {
+      try {
+        target.ws.close(4001, 'kicked by host');
+      } catch {
+        /* already closing */
+      }
+    }, 100);
+    return { kicked: true };
+  },
+
+  // Host-only: hand the host role to another peer in the room. Demotes the
+  // current host to guest and announces the change (both get fresh tokens).
+  transferHost(peer, room, { peerId }) {
+    if (room.hostId !== peer.id) throw new Error('only the host can transfer host');
+    const target = room.getPeer(peerId);
+    if (!target) throw new Error('参会者不存在');
+    if (target.id === peer.id) throw new Error('你已经是主持人');
+    room.hostId = target.id;
+    announceHostChange(room, target.id);
+    // The former host's role dropped to guest; refresh its token too so its
+    // claims match (announceHostChange only reissues the new host's token).
+    notify(peer.ws, 'roleChanged', { token: mintToken(peer, room) });
+    return { hostId: target.id };
+  },
 };
 
 // ---- connection lifecycle --------------------------------------------------
@@ -360,16 +427,9 @@ function handleConnection(ws) {
     const newHostId = wasHost ? room.reassignHostIfNeeded(peerId) : undefined;
     broadcast(room, peerId, 'peerLeft', { peerId });
     if (newHostId) {
-      // The promoted peer's role changed to host; hand it a fresh token so its
-      // claims stay truthful. Everyone else just needs to know who's host now.
-      const newHost = room.getPeer(newHostId);
-      const token = newHost ? mintToken(newHost, room) : undefined;
-      for (const p of room.peers.values()) {
-        notify(p.ws, 'hostChanged', {
-          hostId: newHostId,
-          token: p.id === newHostId ? token : undefined,
-        });
-      }
+      // The promoted peer's role changed to host; announce it (and refresh the
+      // new host's token so its claims stay truthful).
+      announceHostChange(room, newHostId);
     }
     console.log(
       `[ws] peer ${peerId.slice(0, 8)} left room ${room.id} (${room.peers.size} left)`,
@@ -433,13 +493,38 @@ async function main() {
   // Active-speaker relaying is wired per-room in createRoom(), since each
   // meeting has its own router + audio-level observer.
 
-  const server = http.createServer(serveStatic);
+  // Serve over HTTPS when a cert + key are configured, else plain HTTP. Same
+  // handler and WS server either way; only the transport differs. The client
+  // picks ws:// vs wss:// from the page protocol, so no client change is needed.
+  const { certPath, keyPath } = config.tls;
+  let server;
+  let secure = false;
+  if (certPath && keyPath) {
+    try {
+      server = https.createServer(
+        { cert: fs.readFileSync(certPath), key: fs.readFileSync(keyPath) },
+        serveStatic,
+      );
+      secure = true;
+    } catch (err) {
+      console.error(`[tls] failed to load cert/key, falling back to HTTP: ${err.message}`);
+      server = http.createServer(serveStatic);
+    }
+  } else {
+    server = http.createServer(serveStatic);
+  }
+
   const wss = new WebSocketServer({ server, path: '/ws' });
   wss.on('connection', handleConnection);
 
   server.listen(config.listenPort, () => {
-    console.log(`[http] listening on http://localhost:${config.listenPort}`);
-    console.log(`[ws]   signaling on ws://localhost:${config.listenPort}/ws`);
+    const httpScheme = secure ? 'https' : 'http';
+    const wsScheme = secure ? 'wss' : 'ws';
+    console.log(`[http] listening on ${httpScheme}://localhost:${config.listenPort}`);
+    console.log(`[ws]   signaling on ${wsScheme}://localhost:${config.listenPort}/ws`);
+    if (!secure) {
+      console.log('       (http mode: getUserMedia works on localhost only — set TLS_CERT/TLS_KEY for LAN)');
+    }
     console.log('       (during dev, open the Vite URL printed by the client)');
   });
 }

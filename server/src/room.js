@@ -1,6 +1,7 @@
 // In-memory room + peer model for stage 1. One process, one router, all peers
 // in a single room share that router. Stage 3 replaces this with Redis-backed
 // room routing across multiple media nodes.
+import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 
 export class Peer {
   constructor(id, ws) {
@@ -43,6 +44,37 @@ export class Room {
     this.hostId = null; // the first peer to join controls the room
     this.router = router; // this meeting's mediasoup router
     this.audioLevelObserver = audioLevelObserver; // active-speaker observer
+    // Optional meeting password. We store only a salted scrypt hash (never the
+    // plaintext); null means the room is open. Set once by the creator.
+    this.passwordHash = null;
+  }
+
+  // True if this room requires a password to join.
+  get hasPassword() {
+    return this.passwordHash !== null;
+  }
+
+  // Hash + store a password (or clear it when falsy). Uses scrypt with a random
+  // salt; the stored form is `salt:hash` in hex.
+  setPassword(plain) {
+    const pw = String(plain || '').trim();
+    if (!pw) {
+      this.passwordHash = null;
+      return;
+    }
+    const salt = randomBytes(16);
+    const hash = scryptSync(pw, salt, 32);
+    this.passwordHash = `${salt.toString('hex')}:${hash.toString('hex')}`;
+  }
+
+  // Constant-time password check. Open rooms accept any input.
+  verifyPassword(plain) {
+    if (!this.passwordHash) return true;
+    const [saltHex, hashHex] = this.passwordHash.split(':');
+    const salt = Buffer.from(saltHex, 'hex');
+    const expected = Buffer.from(hashHex, 'hex');
+    const actual = scryptSync(String(plain || '').trim(), salt, expected.length);
+    return actual.length === expected.length && timingSafeEqual(actual, expected);
   }
 
   addPeer(peer) {
